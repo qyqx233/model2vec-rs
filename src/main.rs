@@ -7,6 +7,9 @@ use std::path::Path;
 mod model;
 use model::StaticModel;
 
+#[cfg(feature = "webapi")]
+mod webapi;
+
 fn write_output<T: serde::Serialize + std::fmt::Debug>(data: &T, path: Option<String>) -> Result<()> {
     match path {
         Some(p) => {
@@ -48,6 +51,19 @@ enum Commands {
         #[arg(short, long)]
         output: Option<String>,
     },
+    /// Start HTTP server for embedding API
+    #[cfg(feature = "webapi")]
+    Serve {
+        /// Hugging Face repo ID or local path to the model
+        #[arg(short, long)]
+        model: String,
+        /// Host to bind
+        #[arg(short = 'H', long, default_value = "127.0.0.1")]
+        host: String,
+        /// Port to listen on
+        #[arg(short, long, default_value = "3000")]
+        port: u16,
+    },
 }
 
 fn main() -> Result<()> {
@@ -69,6 +85,11 @@ fn main() -> Result<()> {
         } => {
             let embedding = StaticModel::from_pretrained(&model, None, None, None)?.encode_single(&sentence);
             write_output(&embedding, output)?;
+        }
+        #[cfg(feature = "webapi")]
+        Commands::Serve { model, host, port } => {
+            let rt = tokio::runtime::Runtime::new().context("failed to create tokio runtime")?;
+            rt.block_on(webapi::serve(model, host, port))?;
         }
     }
     Ok(())
