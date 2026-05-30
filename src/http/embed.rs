@@ -1,5 +1,7 @@
+#[cfg(feature = "webapi")]
 use std::sync::Arc;
 
+#[cfg(feature = "webapi")]
 use axum::{
     extract::State,
     http::StatusCode,
@@ -7,29 +9,31 @@ use axum::{
     routing::{get, post},
     Router,
 };
+#[cfg(feature = "webapi")]
 use serde::{Deserialize, Serialize};
 
+#[cfg(feature = "webapi")]
+use crate::http::error::json_error;
+#[cfg(feature = "webapi")]
 use crate::model::StaticModel;
 
+#[cfg(feature = "webapi")]
 #[derive(Clone)]
-struct AppState {
+struct EmbedAppState {
     model: Arc<StaticModel>,
     model_name: String,
     dimensions: usize,
 }
 
+#[cfg(feature = "webapi")]
 #[derive(Serialize)]
-struct ErrorResponse {
-    error: String,
-}
-
-#[derive(Serialize)]
-struct HealthResponse {
+struct EmbedHealthResponse {
     status: String,
     model: String,
     dimensions: usize,
 }
 
+#[cfg(feature = "webapi")]
 #[derive(Deserialize)]
 struct EmbedRequest {
     texts: Vec<String>,
@@ -39,6 +43,7 @@ struct EmbedRequest {
     batch_size: usize,
 }
 
+#[cfg(feature = "webapi")]
 #[derive(Serialize)]
 struct EmbedResponse {
     embeddings: Vec<Vec<f32>>,
@@ -47,6 +52,7 @@ struct EmbedResponse {
     count: usize,
 }
 
+#[cfg(feature = "webapi")]
 #[derive(Deserialize)]
 struct EmbedSingleRequest {
     text: String,
@@ -54,6 +60,7 @@ struct EmbedSingleRequest {
     max_length: Option<usize>,
 }
 
+#[cfg(feature = "webapi")]
 #[derive(Serialize)]
 struct EmbedSingleResponse {
     embedding: Vec<f32>,
@@ -61,53 +68,52 @@ struct EmbedSingleResponse {
     model: String,
 }
 
+#[cfg(feature = "webapi")]
 fn default_batch_size() -> usize {
     1024
 }
 
-pub async fn serve(model_id: String, host: String, port: u16) -> anyhow::Result<()> {
+#[cfg(feature = "webapi")]
+pub async fn serve_embed(model_id: String, host: String, port: u16) -> anyhow::Result<()> {
     let model = Arc::new(StaticModel::from_pretrained(&model_id, None, None, None)?);
     let probe = model.encode_single("dim_probe");
     let dimensions = probe.len();
 
-    let state = Arc::new(AppState {
+    let state = Arc::new(EmbedAppState {
         model,
         model_name: model_id,
         dimensions,
     });
 
     let app = Router::new()
-        .route("/health", get(health_handler))
+        .route("/health", get(embed_health_handler))
         .route("/embed", post(embed_handler))
         .route("/embed-single", post(embed_single_handler))
         .with_state(state);
 
     let addr = format!("{}:{}", host, port);
     let listener = tokio::net::TcpListener::bind(&addr).await?;
-    println!("model2vec-web listening on http://{}/", addr);
+    println!("model2vec-web listening on http://{addr}/");
     axum::serve(listener, app).await?;
     Ok(())
 }
 
-async fn health_handler(State(state): State<Arc<AppState>>) -> Json<HealthResponse> {
-    Json(HealthResponse {
+#[cfg(feature = "webapi")]
+async fn embed_health_handler(State(state): State<Arc<EmbedAppState>>) -> Json<EmbedHealthResponse> {
+    Json(EmbedHealthResponse {
         status: "ok".to_string(),
         model: state.model_name.clone(),
         dimensions: state.dimensions,
     })
 }
 
+#[cfg(feature = "webapi")]
 async fn embed_handler(
-    State(state): State<Arc<AppState>>,
+    State(state): State<Arc<EmbedAppState>>,
     Json(req): Json<EmbedRequest>,
-) -> Result<Json<EmbedResponse>, (StatusCode, Json<ErrorResponse>)> {
+) -> Result<Json<EmbedResponse>, (StatusCode, Json<crate::http::error::ErrorResponse>)> {
     if req.texts.is_empty() {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            Json(ErrorResponse {
-                error: "texts array is empty".to_string(),
-            }),
-        ));
+        return Err(json_error(StatusCode::BAD_REQUEST, "texts array is empty"));
     }
 
     let model = Arc::clone(&state.model);
@@ -115,18 +121,14 @@ async fn embed_handler(
     let max_length = req.max_length;
     let batch_size = req.batch_size;
 
-    let embeddings = tokio::task::spawn_blocking(move || {
-        model.encode_with_args(&texts, max_length, batch_size)
-    })
-    .await
-    .map_err(|e| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ErrorResponse {
-                error: format!("embedding task panicked: {}", e),
-            }),
-        )
-    })?;
+    let embeddings = tokio::task::spawn_blocking(move || model.encode_with_args(&texts, max_length, batch_size))
+        .await
+        .map_err(|e| {
+            json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("embedding task panicked: {e}"),
+            )
+        })?;
 
     Ok(Json(EmbedResponse {
         count: embeddings.len(),
@@ -136,10 +138,11 @@ async fn embed_handler(
     }))
 }
 
+#[cfg(feature = "webapi")]
 async fn embed_single_handler(
-    State(state): State<Arc<AppState>>,
+    State(state): State<Arc<EmbedAppState>>,
     Json(req): Json<EmbedSingleRequest>,
-) -> Result<Json<EmbedSingleResponse>, (StatusCode, Json<ErrorResponse>)> {
+) -> Result<Json<EmbedSingleResponse>, (StatusCode, Json<crate::http::error::ErrorResponse>)> {
     let model = Arc::clone(&state.model);
     let text = req.text;
     let max_length = req.max_length;
@@ -153,11 +156,9 @@ async fn embed_single_handler(
     })
     .await
     .map_err(|e| {
-        (
+        json_error(
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ErrorResponse {
-                error: format!("embedding task panicked: {}", e),
-            }),
+            format!("embedding task panicked: {e}"),
         )
     })?
     .into_iter()

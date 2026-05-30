@@ -19,3 +19,6 @@ target/
 local
 .DS_Store
 data
+__pycache__/
+*.pyc
+nohup.out
