@@ -33,6 +33,26 @@ use crate::{
 };
 
 #[cfg(feature = "search")]
+fn deserialize_aliases<'de, D>(deserializer: D) -> Result<Option<Vec<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum AliasesInput {
+        One(String),
+        Many(Vec<String>),
+    }
+
+    let input = Option::<AliasesInput>::deserialize(deserializer)?;
+    Ok(match input {
+        None => None,
+        Some(AliasesInput::One(value)) => Some(vec![value]),
+        Some(AliasesInput::Many(values)) => Some(values),
+    })
+}
+
+#[cfg(feature = "search")]
 #[derive(Debug, Deserialize)]
 pub struct RebuildRequestBody {
     pub input_path: String,
@@ -54,8 +74,10 @@ pub struct RebuildResponse {
 pub struct HospitalDocumentPatchRequest {
     #[serde(default)]
     pub canonical_name: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_aliases")]
     pub aliases: Option<Vec<String>>,
+    #[serde(default)]
+    pub reset_aliases: bool,
     #[serde(default)]
     pub payload: Option<Value>,
 }
@@ -72,8 +94,10 @@ pub struct HospitalBatchPatchItem {
     pub id: String,
     #[serde(default)]
     pub canonical_name: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_aliases")]
     pub aliases: Option<Vec<String>>,
+    #[serde(default)]
+    pub reset_aliases: bool,
     #[serde(default)]
     pub payload: Option<Value>,
 }
@@ -172,6 +196,7 @@ async fn document_batch_patch_handler(
             let patch = HospitalDocumentPatchRequest {
                 canonical_name: item.canonical_name,
                 aliases: item.aliases,
+                reset_aliases: item.reset_aliases,
                 payload: item.payload,
             };
             validate_hospital_patch(&patch).map_err(anyhow::Error::msg)?;
@@ -207,7 +232,7 @@ async fn document_batch_patch_handler(
 
 #[cfg(feature = "search")]
 fn validate_hospital_patch(body: &HospitalDocumentPatchRequest) -> Result<(), String> {
-    if body.canonical_name.is_none() && body.aliases.is_none() && body.payload.is_none() {
+    if body.canonical_name.is_none() && body.aliases.is_none() && body.payload.is_none() && !body.reset_aliases {
         return Err("patch body is empty".to_string());
     }
     if let Some(name) = body.canonical_name.as_deref() {
@@ -228,8 +253,15 @@ fn apply_hospital_patch(doc: &mut SearchDocument, body: HospitalDocumentPatchReq
     if let Some(canonical_name) = body.canonical_name {
         doc.canonical_name = canonical_name.trim().to_string();
     }
+    if body.reset_aliases && body.aliases.is_none() {
+        doc.aliases.clear();
+    }
     if let Some(aliases) = body.aliases {
-        let mut deduped = Vec::new();
+        let mut deduped = if body.reset_aliases {
+            Vec::new()
+        } else {
+            doc.aliases.clone()
+        };
         for alias in aliases {
             let alias = alias.trim();
             if alias.is_empty() || deduped.iter().any(|existing: &String| existing == alias) {

@@ -667,8 +667,11 @@ fn get_payload(doc: &TantivyDocument, field: Field) -> anyhow::Result<Value> {
 }
 
 fn get_texts(doc: &TantivyDocument, field: Field) -> Vec<String> {
-    doc.get_all(field)
-        .filter_map(|value| value.as_str())
-        .map(str::to_string)
-        .collect()
+    let mut values = Vec::new();
+    for value in doc.get_all(field).filter_map(|value| value.as_str()) {
+        if !values.iter().any(|existing| existing == value) {
+            values.push(value.to_string());
+        }
+    }
+    values
 }

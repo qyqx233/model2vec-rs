@@ -7,6 +7,7 @@ use serde_json::Value;
 use crate::search::{
     bm25::{AgentSearchHit, SearchQuery, SearchService},
     domain::SearchDomain,
+    hospital_normalize::normalized_tokens,
 };
 
 const HOSPITAL_TAIL_KEYWORDS: [&str; 8] = [
@@ -19,6 +20,7 @@ const HOSPITAL_TAIL_KEYWORDS: [&str; 8] = [
     "防治所",
     "医院",
 ];
+const SIMPLE_SEARCH_LIMIT: usize = 20;
 const BRANCH_SUFFIXES: [&str; 11] = [
     "总院区",
     "总院",
@@ -33,6 +35,27 @@ const BRANCH_SUFFIXES: [&str; 11] = [
     "北区",
 ];
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum HospitalQueryVariantTier {
+    Weak,
+    Medium,
+    Strong,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum HospitalLocationMatchLevel {
+    Unknown,
+    ProvinceOnly,
+    ExactCity,
+    ExactDistrict,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HospitalQueryVariant {
+    value: String,
+    tier: HospitalQueryVariantTier,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct HospitalNormalizeRequest {
     pub name: String,
@@ -46,6 +69,21 @@ pub struct HospitalNormalizeRequest {
     pub limit: Option<usize>,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+pub struct HospitalSimpleSearchRequest {
+    pub name: String,
+    #[serde(default)]
+    pub province: Option<String>,
+    #[serde(default)]
+    pub city: Option<String>,
+    #[serde(default)]
+    pub district: Option<String>,
+    #[serde(default)]
+    pub topn: Option<usize>,
+    #[serde(default)]
+    pub simple: bool,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct HospitalNormalizeResponse {
     pub query: String,
@@ -57,6 +95,7 @@ pub struct HospitalNormalizeResponse {
 pub struct HospitalCandidate {
     pub id: String,
     pub name: String,
+    pub aliases: Vec<String>,
     pub confidence: f32,
     pub score: u8,
     pub match_details: HospitalMatchDetails,
@@ -84,13 +123,145 @@ pub fn normalize_hospital(
     let recall_limit = (limit * 3).max(20).min(SearchDomain::Hospital.config().max_limit);
 
     let normalized_query = normalize_hospital_text(&req.name);
-    let variants = hospital_query_variants(&req.name);
-    let hits = recall_variant_hits(service, &variants, recall_limit)?;
-    let mut candidates = score_candidates(&req, &normalized_query, &variants, hits);
+    let variants = hospital_query_variants_with_tier(&req.name);
+    let strong_variant_names = effective_hospital_query_variants(&variants, HospitalQueryVariantTier::Strong);
+    let strong_hits = recall_variant_hits(service, &strong_variant_names, recall_limit)?;
+    let mut candidates = score_candidates(&req, &normalized_query, &strong_variant_names, strong_hits);
+
+    let medium_variant_names = effective_hospital_query_variants(&variants, HospitalQueryVariantTier::Medium);
+    if !should_accept_hospital_candidates(&candidates)
+        && !medium_variant_names.is_empty()
+        && medium_variant_names != strong_variant_names
+    {
+        let medium_hits = recall_variant_hits(service, &medium_variant_names, recall_limit)?;
+        let medium_candidates = score_candidates(&req, &normalized_query, &medium_variant_names, medium_hits);
+        if better_hospital_candidates(&medium_candidates, &candidates) {
+            candidates = medium_candidates;
+        }
+    }
     candidates.truncate(limit);
 
     Ok(HospitalNormalizeResponse {
         query: req.name,
+        normalized_query,
+        candidates,
+    })
+}
+
+pub fn search_hospital_simple(
+    service: &SearchService,
+    req: HospitalSimpleSearchRequest,
+) -> anyhow::Result<HospitalNormalizeResponse> {
+    let limit = req
+        .topn
+        .unwrap_or(SIMPLE_SEARCH_LIMIT)
+        .min(SearchDomain::Hospital.config().max_limit)
+        .max(1);
+    let query = req.name;
+    let normalized_query = normalize_hospital_text(&query);
+    let recall_limit = (limit * 3).max(60).min(SearchDomain::Hospital.config().max_limit);
+    let result = service.search_for_agent(
+        SearchDomain::Hospital,
+        SearchQuery {
+            raw_query: query.clone(),
+            limit: recall_limit,
+        },
+    )?;
+
+    let max_tantivy_score = result.hits.iter().map(|hit| hit.score).fold(0.0_f32, f32::max).max(1.0);
+    let mut seen = HashSet::new();
+    let mut candidates = Vec::new();
+    for hit in result.hits {
+        let doc = hit.document;
+        if !seen.insert(doc.id.clone()) {
+            continue;
+        }
+        let location_match_level =
+            request_location_match_level(req.province.as_deref(), req.city.as_deref(), req.district.as_deref(), &doc.payload);
+        if matches!(location_match_level, HospitalLocationMatchLevel::Unknown)
+            && req.province.is_some()
+            && req.city.is_some()
+            && req.district.is_some()
+        {
+            continue;
+        }
+
+        let canonical = normalize_hospital_text(&doc.canonical_name);
+        let normalized_aliases: Vec<String> = doc.aliases.iter().map(|alias| normalize_hospital_text(alias)).collect();
+        let name_match = if canonical == normalized_query {
+            1.0
+        } else if canonical.contains(&normalized_query) || normalized_query.contains(&canonical) {
+            0.8
+        } else {
+            0.0
+        };
+        let alias_match = if normalized_aliases.iter().any(|alias| alias == &normalized_query) {
+            1.0
+        } else if normalized_aliases
+            .iter()
+            .any(|alias| alias.contains(&normalized_query) || normalized_query.contains(alias))
+        {
+            0.8
+        } else {
+            0.0
+        };
+
+        let mut reasons = vec!["fuzzy_search".to_string()];
+        let province_match = has_context_match(req.province.as_deref(), &doc.payload, &["pv", "province"]);
+        let city_match = has_context_match(req.city.as_deref(), &doc.payload, &["ct", "city"]);
+        if province_match {
+            reasons.push("same_province".to_string());
+        }
+        if city_match {
+            reasons.push("same_city".to_string());
+        }
+        let district_match = has_context_match(req.district.as_deref(), &doc.payload, &["dt", "district"]);
+        if district_match {
+            reasons.push("same_district".to_string());
+        }
+
+        let mut score = ((hit.score / max_tantivy_score) * 100.0).clamp(0.0, 100.0);
+        score += match location_match_level {
+            HospitalLocationMatchLevel::ExactDistrict => 6.0,
+            HospitalLocationMatchLevel::ExactCity => 3.0,
+            HospitalLocationMatchLevel::ProvinceOnly => 1.0,
+            HospitalLocationMatchLevel::Unknown => 0.0,
+        };
+        let score = score.clamp(0.0, 100.0).round() as u8;
+        candidates.push((
+            location_match_level,
+            HospitalCandidate {
+            id: doc.id,
+            name: doc.canonical_name,
+            aliases: doc.aliases,
+            confidence: (score as f32) / 100.0,
+            score,
+            match_details: HospitalMatchDetails {
+                name_match,
+                alias_match,
+                province_match,
+                city_match,
+            },
+            reasons,
+            payload: doc.payload,
+        },
+        ));
+    }
+
+    let best_location_level = candidates
+        .iter()
+        .map(|(location_match_level, _)| *location_match_level)
+        .max()
+        .unwrap_or(HospitalLocationMatchLevel::Unknown);
+    let mut candidates = candidates
+        .into_iter()
+        .filter(|(location_match_level, _)| *location_match_level == best_location_level)
+        .map(|(_, candidate)| candidate)
+        .collect::<Vec<_>>();
+    candidates.sort_by(|left, right| right.score.cmp(&left.score).then_with(|| left.name.cmp(&right.name)));
+    candidates.truncate(limit);
+    Ok(HospitalNormalizeResponse {
+        query,
         normalized_query,
         candidates,
     })
@@ -143,10 +314,13 @@ fn score_candidates(
         if !seen.insert(doc.id.clone()) {
             continue;
         }
-        if !matches_required_context(req.province.as_deref(), &doc.payload, &["pv", "province"]) {
-            continue;
-        }
-        if !matches_required_context(req.city.as_deref(), &doc.payload, &["ct", "city"]) {
+        let location_match_level =
+            request_location_match_level(req.province.as_deref(), req.city.as_deref(), req.district.as_deref(), &doc.payload);
+        if matches!(location_match_level, HospitalLocationMatchLevel::Unknown)
+            && req.province.is_some()
+            && req.city.is_some()
+            && req.district.is_some()
+        {
             continue;
         }
 
@@ -211,16 +385,34 @@ fn score_candidates(
             "same_city",
             8.0,
         );
+        add_context_score(
+            req.district.as_deref(),
+            &doc.payload,
+            &mut score,
+            &mut reasons,
+            &["dt", "district"],
+            "same_district",
+            10.0,
+        );
 
         if !exactish {
             score = score.min(90.0);
         }
+        score += match location_match_level {
+            HospitalLocationMatchLevel::ExactDistrict => 6.0,
+            HospitalLocationMatchLevel::ExactCity => 3.0,
+            HospitalLocationMatchLevel::ProvinceOnly => 1.0,
+            HospitalLocationMatchLevel::Unknown => 0.0,
+        };
         score = score.clamp(0.0, 100.0);
         let rounded = score.round() as u8;
 
-        candidates.push(HospitalCandidate {
+        candidates.push((
+            location_match_level,
+            HospitalCandidate {
             id: doc.id,
             name: doc.canonical_name,
+            aliases: doc.aliases,
             confidence: (rounded as f32) / 100.0,
             score: rounded,
             match_details: HospitalMatchDetails {
@@ -231,9 +423,20 @@ fn score_candidates(
             },
             reasons,
             payload: doc.payload,
-        });
+        },
+        ));
     }
 
+    let best_location_level = candidates
+        .iter()
+        .map(|(location_match_level, _)| *location_match_level)
+        .max()
+        .unwrap_or(HospitalLocationMatchLevel::Unknown);
+    let mut candidates = candidates
+        .into_iter()
+        .filter(|(location_match_level, _)| *location_match_level == best_location_level)
+        .map(|(_, candidate)| candidate)
+        .collect::<Vec<_>>();
     candidates.sort_by(|left, right| right.score.cmp(&left.score).then_with(|| left.name.cmp(&right.name)));
     candidates
 }
@@ -242,13 +445,6 @@ fn contains_normalized_variant(value: &str, variants: &HashSet<&str>) -> bool {
     variants
         .iter()
         .any(|variant| !variant.is_empty() && value != *variant && value.contains(*variant))
-}
-
-fn matches_required_context(input: Option<&str>, payload: &Value, keys: &[&str]) -> bool {
-    let Some(input) = input.map(str::trim).filter(|value| !value.is_empty()) else {
-        return true;
-    };
-    has_context_match(Some(input), payload, keys)
 }
 
 fn has_context_match(input: Option<&str>, payload: &Value, keys: &[&str]) -> bool {
@@ -305,42 +501,156 @@ fn normalize_hospital_text(name: &str) -> String {
     normalized
 }
 
+#[cfg(test)]
 fn hospital_query_variants(query: &str) -> Vec<String> {
+    hospital_query_variants_with_tier(query)
+        .into_iter()
+        .map(|variant| variant.value)
+        .collect()
+}
+
+fn push_unique_variant(candidates: &mut Vec<HospitalQueryVariant>, value: String, tier: HospitalQueryVariantTier) {
+    let value = value.trim();
+    if value.is_empty() {
+        return;
+    }
+    if let Some(existing) = candidates.iter_mut().find(|candidate| candidate.value == value) {
+        if tier > existing.tier {
+            existing.tier = tier;
+        }
+        return;
+    }
+    candidates.push(HospitalQueryVariant {
+        value: value.to_string(),
+        tier,
+    });
+}
+
+fn push_expanded_variant(candidates: &mut Vec<HospitalQueryVariant>, value: String) {
+    let tier = if is_generic_only_hospital_variant(&value) {
+        HospitalQueryVariantTier::Weak
+    } else {
+        HospitalQueryVariantTier::Medium
+    };
+    push_unique_variant(candidates, value, tier);
+}
+
+fn is_generic_only_hospital_variant(name: &str) -> bool {
+    contains_hospital_tail(name)
+        && normalized_tokens(name).into_iter().all(|token| {
+            token.ends_with("医院") || HOSPITAL_TAIL_KEYWORDS.iter().any(|keyword| token.contains(keyword))
+        })
+}
+
+fn hospital_query_variants_with_tier(query: &str) -> Vec<HospitalQueryVariant> {
     let base = normalize_hospital_text(query);
     let mut candidates = Vec::new();
-    push_unique(&mut candidates, base.clone());
+    push_unique_variant(&mut candidates, base.clone(), HospitalQueryVariantTier::Strong);
 
     let mut current = base.clone();
     while let Some((outer, inner)) = strip_trailing_parenthesized(&current) {
-        push_unique(&mut candidates, outer.clone());
+        push_unique_variant(&mut candidates, outer.clone(), HospitalQueryVariantTier::Strong);
         if contains_hospital_tail(&inner) {
-            push_unique(&mut candidates, normalize_hospital_text(&inner));
+            push_unique_variant(
+                &mut candidates,
+                normalize_hospital_text(&inner),
+                HospitalQueryVariantTier::Strong,
+            );
         }
         current = outer;
     }
 
     if base.ends_with("门诊") {
-        push_unique(&mut candidates, format!("{base}部"));
+        push_expanded_variant(&mut candidates, format!("{base}部"));
     }
 
     if let Some(main_name) = strip_branch_suffix(&base) {
-        push_unique(&mut candidates, main_name);
+        push_expanded_variant(&mut candidates, main_name);
     }
 
     if let Some((left, right)) = split_compound_hospital_name(&base) {
-        push_unique(&mut candidates, left);
-        push_unique(&mut candidates, right);
+        push_expanded_variant(&mut candidates, left);
+        push_expanded_variant(&mut candidates, right);
     }
 
     candidates
 }
 
-fn push_unique(candidates: &mut Vec<String>, value: String) {
-    let value = value.trim();
-    if value.is_empty() || candidates.iter().any(|existing| existing == value) {
-        return;
+fn effective_hospital_query_variants(
+    variants: &[HospitalQueryVariant],
+    min_tier: HospitalQueryVariantTier,
+) -> Vec<String> {
+    variants
+        .iter()
+        .filter(|variant| {
+            variant.tier >= min_tier
+                && (variant.tier == HospitalQueryVariantTier::Strong
+                    || !is_generic_only_hospital_variant(&variant.value))
+        })
+        .map(|variant| variant.value.clone())
+        .collect()
+}
+
+fn should_accept_hospital_candidates(candidates: &[HospitalCandidate]) -> bool {
+    candidates.first().is_some_and(|candidate| {
+        candidate.score >= 90
+            || candidate.confidence >= 0.9
+            || candidate
+                .reasons
+                .iter()
+                .any(|reason| matches!(reason.as_str(), "variant_exact" | "name_exact" | "alias_exact"))
+    })
+}
+
+fn better_hospital_candidates(candidate: &[HospitalCandidate], current: &[HospitalCandidate]) -> bool {
+    let Some(candidate_top) = candidate.first() else {
+        return false;
+    };
+    let Some(current_top) = current.first() else {
+        return true;
+    };
+
+    candidate_top.score > current_top.score
+        || (candidate_top.score == current_top.score
+            && candidate_top
+                .match_details
+                .alias_match
+                .total_cmp(&current_top.match_details.alias_match)
+                .is_gt())
+}
+
+fn request_location_match_level(
+    province: Option<&str>,
+    city: Option<&str>,
+    district: Option<&str>,
+    payload: &Value,
+) -> HospitalLocationMatchLevel {
+    let province_match = input_payload_field_matches(province, payload, &["pv", "province"]);
+    let city_match = input_payload_field_matches(city, payload, &["ct", "city"]);
+    let district_match = input_payload_field_matches(district, payload, &["dt", "district"]);
+
+    if matches!(province_match, Some(false))
+        || matches!(city_match, Some(false))
+        || matches!(district_match, Some(false))
+    {
+        return HospitalLocationMatchLevel::Unknown;
     }
-    candidates.push(value.to_string());
+    if matches!(district_match, Some(true)) {
+        return HospitalLocationMatchLevel::ExactDistrict;
+    }
+    if matches!(city_match, Some(true)) {
+        return HospitalLocationMatchLevel::ExactCity;
+    }
+    if matches!(province_match, Some(true)) {
+        return HospitalLocationMatchLevel::ProvinceOnly;
+    }
+    HospitalLocationMatchLevel::Unknown
+}
+
+fn input_payload_field_matches(input: Option<&str>, payload: &Value, keys: &[&str]) -> Option<bool> {
+    let input = input.map(str::trim).filter(|value| !value.is_empty())?;
+    let payload_value = payload_text_any(payload, keys)?;
+    Some(normalize_hospital_text(input) == normalize_hospital_text(&payload_value))
 }
 
 fn contains_hospital_tail(name: &str) -> bool {
@@ -433,7 +743,7 @@ pub fn validate_request(req: &HospitalNormalizeRequest) -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::hospital_query_variants;
+    use super::{effective_hospital_query_variants, hospital_query_variants, hospital_query_variants_with_tier, HospitalQueryVariantTier};
 
     #[test]
     fn test_hospital_query_variants_strip_branch_suffix() {
@@ -445,5 +755,12 @@ mod tests {
     fn test_hospital_query_variants_expand_clinic_suffix() {
         let variants = hospital_query_variants("苏州市立医院门诊");
         assert!(variants.contains(&"苏州市立医院门诊部".to_string()));
+    }
+
+    #[test]
+    fn test_effective_hospital_query_variants_drop_generic_only_tail_variants() {
+        let variants = hospital_query_variants_with_tier("广州市天河区冼村街道社区卫生服务中心");
+        let effective = effective_hospital_query_variants(&variants, HospitalQueryVariantTier::Medium);
+        assert!(!effective.contains(&"卫生服务中心".to_string()));
     }
 }

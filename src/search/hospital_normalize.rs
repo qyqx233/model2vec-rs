@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet},
     sync::{Mutex, OnceLock},
 };
@@ -7,6 +8,7 @@ use jieba_rs::Jieba;
 use serde_json::Value;
 
 const ADMIN_DIVISION_JSON: &str = include_str!("../../assets/data/administrative_division.json");
+const HOSPITAL_JIEBA_DICT: &str = include_str!("../../assets/data/hospital_jieba_dict.txt");
 const COMPANY_SUFFIXES: [&str; 5] = ["有限责任公司", "股份有限公司", "有限公司", "有限合伙", "普通合伙"];
 const HOSPITAL_TAIL_KEYWORDS: [&str; 9] = [
     "社区卫生服务中心",
@@ -199,97 +201,7 @@ pub fn name_variants(name: &str) -> HashSet<String> {
             }
         }
 
-        push_replace(&mut queue, &mut seen, current, "中医院", "中医医院");
-        push_replace(&mut queue, &mut seen, current, "中医医院", "中医院");
-        push_replace(&mut queue, &mut seen, current, "市市医院", "市医院");
-        push_replace(&mut queue, &mut seen, current, "保键", "保健");
-        push_replace(&mut queue, &mut seen, current, "服区", "服务");
-        push_replace_many(
-            &mut queue,
-            &mut seen,
-            current,
-            "妇幼保健院",
-            &["妇幼保健所", "妇幼保健站", "妇幼保健计划生育服务中心"],
-        );
-        push_replace_many(
-            &mut queue,
-            &mut seen,
-            current,
-            "妇幼保健所",
-            &["妇幼保健院", "妇幼保健站", "妇幼保健计划生育服务中心"],
-        );
-        push_replace_many(
-            &mut queue,
-            &mut seen,
-            current,
-            "妇幼保健站",
-            &["妇幼保健院", "妇幼保健所", "妇幼保健计划生育服务中心"],
-        );
-        push_replace_many(
-            &mut queue,
-            &mut seen,
-            current,
-            "妇幼保健计划生育服务中心",
-            &["妇幼保健院", "妇幼保健所", "妇幼保健站", "妇女儿童保健中心"],
-        );
-        push_replace(
-            &mut queue,
-            &mut seen,
-            current,
-            "妇女儿童保健中心",
-            "妇幼保健计划生育服务中心",
-        );
-        push_replace(&mut queue, &mut seen, current, "精神病院", "精神卫生中心");
-        push_replace(&mut queue, &mut seen, current, "精神卫生中心", "精神病院");
-        push_replace(&mut queue, &mut seen, current, "皮肤病性病医院", "皮肤病医院");
-        push_replace(&mut queue, &mut seen, current, "皮肤病医院", "皮肤病性病医院");
-        push_replace_many(&mut queue, &mut seen, current, "蒙医院", &["蒙医医院", "蒙医综合医院"]);
-        push_replace_many(&mut queue, &mut seen, current, "蒙医医院", &["蒙医院", "蒙医综合医院"]);
-        push_replace_many(&mut queue, &mut seen, current, "蒙医综合医院", &["蒙医院", "蒙医医院"]);
-        push_replace(&mut queue, &mut seen, current, "中蒙医院", "中医蒙医医院");
-        push_replace(&mut queue, &mut seen, current, "中医蒙医医院", "中蒙医院");
-        push_replace(&mut queue, &mut seen, current, "中西结合医院", "中西医结合医院");
-        push_replace(&mut queue, &mut seen, current, "中西医结合医院", "中西结合医院");
-        push_replace(
-            &mut queue,
-            &mut seen,
-            current,
-            "街社区卫生服务中心",
-            "街道社区卫生服务中心",
-        );
-        push_replace(
-            &mut queue,
-            &mut seen,
-            current,
-            "街道社区卫生服务中心",
-            "街社区卫生服务中心",
-        );
-        push_replace(&mut queue, &mut seen, current, "镇中心卫生院", "镇卫生院");
-        push_replace(&mut queue, &mut seen, current, "镇卫生院", "镇中心卫生院");
-        push_replace(&mut queue, &mut seen, current, "乡中心卫生院", "乡卫生院");
-        push_replace(&mut queue, &mut seen, current, "乡卫生院", "乡中心卫生院");
-        push_replace(&mut queue, &mut seen, current, "街办事处", "街道办事处");
-        push_replace(&mut queue, &mut seen, current, "街道办事处", "街办事处");
-
-        if let Some(stem) = current.strip_suffix("乡医院") {
-            push(&mut queue, &mut seen, &format!("{stem}乡卫生院"));
-            push(&mut queue, &mut seen, &format!("{stem}乡中心卫生院"));
-        }
-        if let Some(stem) = current.strip_suffix("镇医院") {
-            push(&mut queue, &mut seen, &format!("{stem}镇卫生院"));
-            push(&mut queue, &mut seen, &format!("{stem}镇中心卫生院"));
-        }
-        if let Some(stem) = current.strip_suffix("急救中心站") {
-            push(&mut queue, &mut seen, &format!("{stem}急救中心"));
-        }
-        if let Some(stem) = current.strip_suffix("皮肤病院") {
-            push(&mut queue, &mut seen, &format!("{stem}皮肤病医院"));
-            push(&mut queue, &mut seen, &format!("{stem}皮肤病防治院"));
-        }
-
-        if current.ends_with("门诊") {
-            push(&mut queue, &mut seen, &format!("{current}部"));
-        }
+        push_equivalent_name_variants(&mut queue, &mut seen, current);
 
         for token in DEVELOPMENT_ZONE_TOKENS {
             if current.contains(token) {
@@ -383,6 +295,27 @@ pub fn name_variants(name: &str) -> HashSet<String> {
             (!normalized.is_empty()).then_some(normalized)
         })
         .collect()
+}
+
+pub fn equivalent_name_variants(name: &str) -> Vec<String> {
+    let seed = name.trim();
+    let mut queue = Vec::new();
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    push(&mut queue, &mut seen, seed);
+
+    while let Some(current) = queue.pop() {
+        let current = current.trim();
+        if current.is_empty() {
+            continue;
+        }
+        if !out.iter().any(|existing| existing == current) {
+            out.push(current.to_string());
+        }
+        push_equivalent_name_variants(&mut queue, &mut seen, current);
+    }
+
+    out
 }
 
 pub fn normalized_tokens(name: &str) -> Vec<String> {
@@ -546,6 +479,55 @@ fn push_replace_many(
         for to in replacements {
             push(queue, seen, &current.replace(from, to));
         }
+    }
+}
+
+fn push_equivalent_name_variants(queue: &mut Vec<String>, seen: &mut HashSet<String>, current: &str) {
+    push_replace(queue, seen, current, "中医院", "中医医院");
+    push_replace(queue, seen, current, "中医医院", "中医院");
+    push_replace(queue, seen, current, "市市医院", "市医院");
+    push_replace(queue, seen, current, "保键", "保健");
+    push_replace(queue, seen, current, "服区", "服务");
+    push_replace_many(queue, seen, current, "妇幼保健院", &["妇幼保健计划生育服务中心"]);
+    push_replace_many(queue, seen, current, "妇幼保健计划生育服务中心", &["妇幼保健院"]);
+    push_replace(queue, seen, current, "精神病院", "精神卫生中心");
+    push_replace(queue, seen, current, "精神卫生中心", "精神病院");
+    push_replace(queue, seen, current, "皮肤病性病医院", "皮肤病医院");
+    push_replace(queue, seen, current, "皮肤病医院", "皮肤病性病医院");
+    push_replace_many(queue, seen, current, "蒙医院", &["蒙医医院", "蒙医综合医院"]);
+    push_replace_many(queue, seen, current, "蒙医医院", &["蒙医院", "蒙医综合医院"]);
+    push_replace_many(queue, seen, current, "蒙医综合医院", &["蒙医院", "蒙医医院"]);
+    push_replace(queue, seen, current, "中蒙医院", "中医蒙医医院");
+    push_replace(queue, seen, current, "中医蒙医医院", "中蒙医院");
+    push_replace(queue, seen, current, "中西结合医院", "中西医结合医院");
+    push_replace(queue, seen, current, "中西医结合医院", "中西结合医院");
+    push_replace(queue, seen, current, "街社区卫生服务中心", "街道社区卫生服务中心");
+    push_replace(queue, seen, current, "街道社区卫生服务中心", "街社区卫生服务中心");
+    push_replace(queue, seen, current, "镇中心卫生院", "镇卫生院");
+    push_replace(queue, seen, current, "镇卫生院", "镇中心卫生院");
+    push_replace(queue, seen, current, "乡中心卫生院", "乡卫生院");
+    push_replace(queue, seen, current, "乡卫生院", "乡中心卫生院");
+    push_replace(queue, seen, current, "街办事处", "街道办事处");
+    push_replace(queue, seen, current, "街道办事处", "街办事处");
+
+    if let Some(stem) = current.strip_suffix("乡医院") {
+        push(queue, seen, &format!("{stem}乡卫生院"));
+        push(queue, seen, &format!("{stem}乡中心卫生院"));
+    }
+    if let Some(stem) = current.strip_suffix("镇医院") {
+        push(queue, seen, &format!("{stem}镇卫生院"));
+        push(queue, seen, &format!("{stem}镇中心卫生院"));
+    }
+    if let Some(stem) = current.strip_suffix("急救中心站") {
+        push(queue, seen, &format!("{stem}急救中心"));
+    }
+    if let Some(stem) = current.strip_suffix("皮肤病院") {
+        push(queue, seen, &format!("{stem}皮肤病医院"));
+        push(queue, seen, &format!("{stem}皮肤病防治院"));
+    }
+
+    if current.ends_with("门诊") {
+        push(queue, seen, &format!("{current}部"));
     }
 }
 
@@ -847,6 +829,10 @@ fn raw_normalized_tokens(name: &str) -> Vec<String> {
     tokens
 }
 
+pub fn jieba_normalized_tokens(name: &str) -> Vec<String> {
+    raw_normalized_tokens(name)
+}
+
 fn push_token_source(values: &mut Vec<String>, value: &str) {
     let trimmed = value.trim();
     if trimmed.is_empty() || values.iter().any(|existing| existing == trimmed) {
@@ -910,7 +896,35 @@ fn normalized_generic_whole_names() -> &'static HashSet<String> {
 }
 
 fn jieba() -> &'static Jieba {
-    JIEBA.get_or_init(Jieba::new)
+    JIEBA.get_or_init(|| {
+        let mut jieba = Jieba::new();
+        for line in HOSPITAL_JIEBA_DICT.lines() {
+            let word = line.trim();
+            if word.is_empty() || word.starts_with('#') {
+                continue;
+            }
+            jieba.add_word(word, None, None);
+        }
+        jieba
+    })
+}
+
+pub fn jieba_baseline_cut(name: &str) -> Vec<String> {
+    Jieba::new()
+        .cut(name, false)
+        .into_iter()
+        .map(|raw| normalize_text(raw))
+        .filter(|token| !token.is_empty())
+        .collect()
+}
+
+pub fn hospital_jieba_dict_words() -> Vec<Cow<'static, str>> {
+    HOSPITAL_JIEBA_DICT
+        .lines()
+        .map(str::trim)
+        .filter(|word| !word.is_empty() && !word.starts_with('#'))
+        .map(Cow::from)
+        .collect()
 }
 
 fn token_cache() -> &'static Mutex<HashMap<String, Vec<String>>> {
@@ -920,8 +934,8 @@ fn token_cache() -> &'static Mutex<HashMap<String, Vec<String>>> {
 #[cfg(test)]
 mod tests {
     use super::{
-        company_augmented_match, match_score, matched_candidates, name_variants, same_hospital, scored_candidates,
-        token_superset_match,
+        company_augmented_match, equivalent_name_variants, jieba_normalized_tokens, match_score, matched_candidates,
+        name_variants, same_hospital, scored_candidates, token_superset_match,
     };
 
     #[test]
@@ -963,6 +977,30 @@ mod tests {
     }
 
     #[test]
+    fn test_equivalent_name_variants_expand_integrated_medicine_aliases() {
+        let variants = equivalent_name_variants("北京市大兴区中西医结合医院");
+        assert!(variants.contains(&"北京市大兴区中西结合医院".to_string()));
+
+        let reverse_variants = equivalent_name_variants("北京市大兴区中西结合医院");
+        assert!(reverse_variants.contains(&"北京市大兴区中西医结合医院".to_string()));
+    }
+
+    #[test]
+    fn test_equivalent_name_variants_limit_maternal_child_aliases() {
+        let variants = equivalent_name_variants("广州市越秀区妇幼保健院");
+        assert!(variants.contains(&"广州市越秀区妇幼保健计划生育服务中心".to_string()));
+        assert!(!variants.contains(&"广州市越秀区妇幼保健所".to_string()));
+        assert!(!variants.contains(&"广州市越秀区妇幼保健站".to_string()));
+        assert!(!variants.contains(&"广州市越秀区妇女儿童保健中心".to_string()));
+
+        let reverse_variants = equivalent_name_variants("广州市越秀区妇幼保健计划生育服务中心");
+        assert!(reverse_variants.contains(&"广州市越秀区妇幼保健院".to_string()));
+        assert!(!reverse_variants.contains(&"广州市越秀区妇幼保健所".to_string()));
+        assert!(!reverse_variants.contains(&"广州市越秀区妇幼保健站".to_string()));
+        assert!(!reverse_variants.contains(&"广州市越秀区妇女儿童保健中心".to_string()));
+    }
+
+    #[test]
     fn test_token_superset_match_matches_python() {
         assert!(token_superset_match("北京大学第三医院", "北京大学第三医院北院"));
     }
@@ -1001,5 +1039,11 @@ mod tests {
         let candidates = ["苏州海吉亚医院有限公司".to_string(), "北京大学第三医院".to_string()];
         let scored = scored_candidates("海吉亚医院", &candidates);
         assert_eq!(scored, vec![("苏州海吉亚医院有限公司", 75)]);
+    }
+
+    #[test]
+    fn test_jieba_builtin_hospital_dict_keeps_second_people_hospital_together() {
+        let tokens = jieba_normalized_tokens("上海市第二人民医院");
+        assert!(tokens.iter().any(|token| token == "第二人民医院"));
     }
 }

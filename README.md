@@ -136,6 +136,39 @@ The compiled binary installed via `cargo install` is significantly faster (often
     model2vec-rs encode my_texts.txt "minishlab/potion-base-8M" --output embeddings_output.json
     ```
 
+## Service Development
+
+This repository also contains an HTTP service layer for embedding and BM25-based search workflows.
+
+Typical local commands:
+
+```bash
+# embedding API
+cargo run --features webapi -- serve --model minishlab/potion-base-8M
+
+# search API
+cargo run --features search -- serve-search --data-dir local/data
+
+# rebuild a search index
+cargo run --features search -- build-index --domain hospital --input data/samples/import.jsonl --data-dir local/data
+```
+
+## Repository Layout
+
+The project is organized around three main areas:
+
+- `src/model.rs`: embedding model loading and inference
+- `src/http/`: HTTP routing and handlers for embedding/search/admin endpoints
+- `src/search/`: BM25 indexing, normalization, hospital resolution, and insurer-hospital mapping
+
+Supporting repository folders:
+
+- `scripts/`: Python and shell utilities used for data prep and operational tasks
+- `data/samples/`: example input files and working datasets
+- `data/reports/`: generated comparison and normalization reports
+- `assets/data/`: static bundled resources such as administrative division data
+- `local/`: local-only runtime data such as search indexes
+
 
 ## Features
 

@@ -9,7 +9,12 @@ use crate::http;
 use crate::model::StaticModel;
 #[cfg(feature = "search")]
 use crate::search::{
-    bm25::SearchService, document_import::InputFormat, domain::SearchDomain, settings::SearchSettings,
+    bm25::SearchService,
+    document_import::InputFormat,
+    domain::SearchDomain,
+    hospital_terms::{mine_hospital_terms, parse_input_format, validate_term_mining_input},
+    hospital_terms::{generate_hospital_jieba_dict, write_hospital_jieba_dict},
+    settings::SearchSettings,
 };
 
 fn write_output<T: serde::Serialize + std::fmt::Debug>(data: &T, path: Option<String>) -> Result<()> {
@@ -95,6 +100,56 @@ enum Commands {
         #[arg(short, long, default_value = "3000")]
         port: u16,
     },
+    /// Use jieba to mine frequent hospital terms from CSV or JSONL samples
+    #[cfg(feature = "search")]
+    MineHospitalTerms {
+        /// Input CSV or JSONL file
+        #[arg(long)]
+        input: PathBuf,
+        /// Optional input format override: csv or jsonl
+        #[arg(long)]
+        format: Option<String>,
+        /// Minimum document frequency to keep
+        #[arg(long, default_value_t = 5)]
+        min_doc_freq: usize,
+        /// Maximum number of terms to output; 0 means no truncation
+        #[arg(long, default_value_t = 200)]
+        top_k: usize,
+        /// Maximum jieba ngram width to mine
+        #[arg(long, default_value_t = 4)]
+        max_ngram: usize,
+        /// Exclude aliases and only mine canonical names
+        #[arg(long, default_value_t = false)]
+        no_aliases: bool,
+        /// Optional output file (JSON)
+        #[arg(short, long)]
+        output: Option<String>,
+    },
+    /// Generate a built-in jieba hospital dictionary from high-frequency terms
+    #[cfg(feature = "search")]
+    GenerateHospitalJiebaDict {
+        /// Input CSV or JSONL file
+        #[arg(long)]
+        input: PathBuf,
+        /// Optional input format override: csv or jsonl
+        #[arg(long)]
+        format: Option<String>,
+        /// Minimum document frequency to keep
+        #[arg(long, default_value_t = 20)]
+        min_doc_freq: usize,
+        /// Maximum jieba ngram width to mine
+        #[arg(long, default_value_t = 4)]
+        max_ngram: usize,
+        /// Exclude aliases and only mine canonical names
+        #[arg(long, default_value_t = false)]
+        no_aliases: bool,
+        /// Output dict path
+        #[arg(long, default_value = "assets/data/hospital_jieba_dict.txt")]
+        output: PathBuf,
+        /// Optional JSON report path
+        #[arg(long)]
+        report_output: Option<String>,
+    },
 }
 
 pub fn run() -> Result<()> {
@@ -149,6 +204,48 @@ pub fn run() -> Result<()> {
             service.load_existing()?;
             let rt = tokio::runtime::Runtime::new().context("failed to create tokio runtime")?;
             rt.block_on(http::serve_search(service, host, port))?;
+        }
+        #[cfg(feature = "search")]
+        Commands::MineHospitalTerms {
+            input,
+            format,
+            min_doc_freq,
+            top_k,
+            max_ngram,
+            no_aliases,
+            output,
+        } => {
+            let input = validate_term_mining_input(input)?;
+            let format = parse_input_format(format)?;
+            let report = mine_hospital_terms(&input, format, min_doc_freq, top_k, max_ngram, !no_aliases)?;
+            match output {
+                Some(path) => write_output(&report, Some(path))?,
+                None => println!("{}", serde_json::to_string_pretty(&report).context("failed to render JSON")?),
+            }
+        }
+        #[cfg(feature = "search")]
+        Commands::GenerateHospitalJiebaDict {
+            input,
+            format,
+            min_doc_freq,
+            max_ngram,
+            no_aliases,
+            output,
+            report_output,
+        } => {
+            let input = validate_term_mining_input(input)?;
+            let format = parse_input_format(format)?;
+            let report = generate_hospital_jieba_dict(&input, format, min_doc_freq, max_ngram, !no_aliases)?;
+            write_hospital_jieba_dict(&output, &report)?;
+            if let Some(path) = report_output {
+                write_output(&report, Some(path))?;
+            } else {
+                println!(
+                    "generated {} entries into {}",
+                    report.entries.len(),
+                    output.display()
+                );
+            }
         }
     }
     Ok(())
