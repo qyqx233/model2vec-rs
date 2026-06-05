@@ -38,10 +38,10 @@ use crate::{
         },
         insurer_hospital_map::{
             compare_candidates_for_anchor_query, is_absolutely_safe_hospital_conversion, lookup,
-            query_candidate_is_exact_or_admin_light, request_location_match_level, search_insurer_hospitals,
-            search_insurer_hospitals_simple, AcceptState, InsurerHospitalMapLookup, LocationMatchLevel,
-            InsurerHospitalResolveRequest, InsurerHospitalSearchCandidate,
-            InsurerHospitalSearchRequest, InsurerHospitalSearchResponse, InsurerHospitalSimpleSearchRequest,
+            query_candidate_is_exact_or_admin_light, query_candidate_strength, request_location_match_level,
+            search_insurer_hospitals, search_insurer_hospitals_simple, AcceptState, InsurerHospitalMapLookup,
+            InsurerHospitalResolveRequest, InsurerHospitalSearchCandidate, InsurerHospitalSearchRequest,
+            InsurerHospitalSearchResponse, InsurerHospitalSimpleSearchRequest, LocationMatchLevel, NameMatchStrength,
             MAX_INSURER_BM25_QUERIES_PER_REQUEST, NO_HOSPITAL_CODE,
         },
     },
@@ -53,6 +53,12 @@ const INSURER_HOSPITAL_RESOLVE_BATCH_MAX_SIZE: usize = 256;
 const MAX_RELAXED_FALLBACK_BM25_QUERIES: usize = MAX_INSURER_BM25_QUERIES_PER_REQUEST;
 #[cfg(feature = "search")]
 const MAX_RELAXED_BEST_EFFORT_BM25_QUERIES: usize = MAX_INSURER_BM25_QUERIES_PER_REQUEST + 2;
+#[cfg(feature = "search")]
+const RELAXED_SOFT_TOP1_SOURCE: &str = "relaxed_soft_top1";
+#[cfg(feature = "search")]
+const RELAXED_HOSPITAL_TOPK: usize = 5;
+#[cfg(feature = "search")]
+const RELAXED_FINALIST_LIMIT: usize = 5;
 
 #[cfg(feature = "search")]
 #[derive(Clone)]
@@ -104,11 +110,17 @@ struct InsurerHospitalResolveBatchResponse {
 #[cfg(feature = "search")]
 #[derive(Debug, Clone, Serialize)]
 struct InsurerHospitalResolveTop1Record {
+    #[serde(skip_serializing_if = "String::is_empty")]
     hospital_code: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
     hospital_name: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
     province: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
     city: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
     district: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
     type_: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     tier: Option<String>,
@@ -564,8 +576,12 @@ async fn resolve_insurer_hospital_relaxed_batch(
 
     results
         .into_iter()
-        .collect::<Option<Vec<_>>>()
-        .ok_or_else(|| json_error(StatusCode::INTERNAL_SERVER_ERROR, "missing batch resolve result"))
+        .map(|record| {
+            record
+                .map(|record| record)
+                .ok_or_else(|| json_error(StatusCode::INTERNAL_SERVER_ERROR, "missing batch resolve result"))
+        })
+        .collect()
 }
 
 #[cfg(feature = "search")]
@@ -606,28 +622,34 @@ fn resolve_relaxed_top1(
             limit: request.limit.or(Some(5)),
         },
     )?;
-    let hospital_top1 = hospital.candidates.first();
+    let hospital_candidates = retain_relaxed_hospital_candidates(&hospital.candidates);
+    let hospital_anchors = collect_relaxed_hospital_anchors(&hospital_candidates);
 
     let mut candidate_pool = raw_result.candidates;
     candidate_pool.extend(fallback_insurer_hospital_candidates(
         search_service,
         request,
-        hospital_top1,
+        &hospital_candidates,
+        &hospital_anchors,
     )?);
 
-    if let Some(candidate) = select_best_relaxed_candidate(request, candidate_pool, hospital_top1) {
+    if let Some(candidate) =
+        select_best_relaxed_candidate(request, candidate_pool, &hospital_candidates, &hospital_anchors)
+    {
+        let matched_hospital = best_matching_hospital_candidate(&candidate, &hospital_candidates);
         return Ok(relaxed_top1_record_from_insurer_candidate(
             search_service,
             &request.name,
             &candidate,
-            hospital_top1,
+            matched_hospital,
         ));
     }
 
     Ok(
-        best_effort_insurer_hospital_candidate(search_service, request, hospital_top1)
+        best_effort_insurer_hospital_candidate(search_service, request, &hospital_candidates, &hospital_anchors)
             .map(|candidate| {
-                relaxed_top1_record_from_insurer_candidate(search_service, &request.name, &candidate, hospital_top1)
+                let matched_hospital = best_matching_hospital_candidate(&candidate, &hospital_candidates);
+                relaxed_top1_record_from_insurer_candidate(search_service, &request.name, &candidate, matched_hospital)
             })
             .unwrap_or_else(empty_top1_record),
     )
@@ -752,20 +774,85 @@ fn candidate_matches_hospital_safely(candidate: &InsurerHospitalSearchCandidate,
 }
 
 #[cfg(feature = "search")]
+fn retain_relaxed_hospital_candidates(candidates: &[HospitalCandidate]) -> Vec<HospitalCandidate> {
+    let Some(top) = candidates.first() else {
+        return Vec::new();
+    };
+    let min_score = top.score.saturating_sub(8);
+    candidates
+        .iter()
+        .take(RELAXED_HOSPITAL_TOPK)
+        .filter(|candidate| candidate.score >= min_score)
+        .cloned()
+        .collect()
+}
+
+#[cfg(feature = "search")]
+fn collect_relaxed_hospital_anchors(hospital_candidates: &[HospitalCandidate]) -> Vec<HospitalAnchor> {
+    let mut anchors = Vec::new();
+    for (index, hospital) in hospital_candidates.iter().enumerate() {
+        push_relaxed_hospital_anchor(
+            &mut anchors,
+            HospitalAnchor {
+                hospital_rank: index,
+                hospital_score: hospital.score,
+                hospital_name: hospital.name.clone(),
+                kind: HospitalAnchorKind::Canonical,
+            },
+        );
+        for alias in &hospital.aliases {
+            push_relaxed_hospital_anchor(
+                &mut anchors,
+                HospitalAnchor {
+                    hospital_rank: index,
+                    hospital_score: hospital.score,
+                    hospital_name: alias.clone(),
+                    kind: HospitalAnchorKind::Alias,
+                },
+            );
+        }
+    }
+    anchors
+}
+
+#[cfg(feature = "search")]
+fn push_relaxed_hospital_anchor(anchors: &mut Vec<HospitalAnchor>, anchor: HospitalAnchor) {
+    let trimmed = anchor.hospital_name.trim();
+    if trimmed.is_empty() || anchors.iter().any(|existing| existing.hospital_name == trimmed) {
+        return;
+    }
+    anchors.push(HospitalAnchor {
+        hospital_name: trimmed.to_string(),
+        ..anchor
+    });
+}
+
+#[cfg(feature = "search")]
+fn best_matching_hospital_candidate<'a>(
+    candidate: &InsurerHospitalSearchCandidate,
+    hospital_candidates: &'a [HospitalCandidate],
+) -> Option<&'a HospitalCandidate> {
+    hospital_candidates
+        .iter()
+        .find(|hospital| candidate_matches_hospital_safely(candidate, hospital))
+        .or_else(|| {
+            let anchors = collect_relaxed_hospital_anchors(hospital_candidates);
+            let best = best_anchor_match_for_candidate(candidate, &anchors)?;
+            hospital_candidates.get(best.hospital_rank)
+        })
+}
+
+#[cfg(feature = "search")]
 fn fallback_insurer_hospital_candidates(
     search_service: &SearchService,
     request: &InsurerHospitalResolveRequest,
-    hospital_top1: Option<&HospitalCandidate>,
+    hospital_candidates: &[HospitalCandidate],
+    hospital_anchors: &[HospitalAnchor],
 ) -> anyhow::Result<Vec<InsurerHospitalSearchCandidate>> {
-    let mut queries = Vec::new();
-    if let Some(top1) = hospital_top1 {
-        push_hospital_query_seeds(&mut queries, top1);
-    }
-
     let contexts = unique_relaxed_contexts(request);
     let mut bm25_queries_used = 0_usize;
     let mut candidates = Vec::new();
-    'query_loop: for (query_index, query) in queries.into_iter().enumerate() {
+    'query_loop: for (query_index, anchor) in hospital_anchors.iter().enumerate() {
         for (province, city, district, relax_level) in &contexts {
             if bm25_queries_used >= MAX_RELAXED_FALLBACK_BM25_QUERIES {
                 break 'query_loop;
@@ -781,22 +868,26 @@ fn fallback_insurer_hospital_candidates(
                 search_service,
                 InsurerHospitalSimpleSearchRequest {
                     insurer_id: request.insurer_id.clone(),
-                    name: query.clone(),
+                    name: anchor.hospital_name.clone(),
                     province: province.clone(),
                     city: city.clone(),
                     district: district.clone(),
                 },
             )?;
-            let Some(candidate) = result.candidates.into_iter().next() else {
-                continue;
-            };
-            let is_strong = candidate_matches_query_safely(&query, &candidate)
-                || hospital_top1
-                    .map(|hospital| candidate_matches_hospital_safely(&candidate, hospital))
-                    .unwrap_or(false);
-            candidates.push(candidate);
-            if is_strong {
-                break 'query_loop;
+            for candidate in result
+                .candidates
+                .into_iter()
+                .filter(|candidate| candidate.insurer_hospital_code != NO_HOSPITAL_CODE)
+                .take(3)
+            {
+                let is_strong = candidate_matches_query_safely(&anchor.hospital_name, &candidate)
+                    || hospital_candidates
+                        .iter()
+                        .any(|hospital| candidate_matches_hospital_safely(&candidate, hospital));
+                candidates.push(candidate);
+                if is_strong {
+                    break 'query_loop;
+                }
             }
         }
     }
@@ -835,12 +926,13 @@ fn unique_relaxed_contexts(
 fn best_effort_insurer_hospital_candidate(
     search_service: &SearchService,
     request: &InsurerHospitalResolveRequest,
-    hospital_top1: Option<&HospitalCandidate>,
+    hospital_candidates: &[HospitalCandidate],
+    hospital_anchors: &[HospitalAnchor],
 ) -> Option<InsurerHospitalSearchCandidate> {
     let mut queries = Vec::new();
     push_unique_query(&mut queries, &request.name);
-    if let Some(top1) = hospital_top1 {
-        push_hospital_query_seeds(&mut queries, top1);
+    for anchor in hospital_anchors {
+        push_unique_query(&mut queries, &anchor.hospital_name);
     }
 
     let contexts = unique_relaxed_contexts(request);
@@ -848,7 +940,7 @@ fn best_effort_insurer_hospital_candidate(
         "[best_effort] query={:?} insurer_id={} hospital_top1={:?} queries={:?} contexts={:?}",
         request.name,
         request.insurer_id,
-        hospital_top1.map(|hospital| hospital.name.as_str()),
+        hospital_candidates.first().map(|hospital| hospital.name.as_str()),
         queries,
         contexts
     );
@@ -903,9 +995,9 @@ fn best_effort_insurer_hospital_candidate(
                 .take(3)
             {
                 let is_strong = candidate_matches_query_safely(&request.name, &candidate)
-                    || hospital_top1
-                        .map(|hospital| candidate_matches_hospital_safely(&candidate, hospital))
-                        .unwrap_or(false);
+                    || hospital_candidates
+                        .iter()
+                        .any(|hospital| candidate_matches_hospital_safely(&candidate, hospital));
                 debug_print!(
                     "[best_effort] add candidate={} strong={} location={:?}",
                     format!(
@@ -943,7 +1035,26 @@ fn best_effort_insurer_hospital_candidate(
             ))
             .collect::<Vec<_>>()
     );
-    let selected = select_best_relaxed_candidate(request, candidate_pool, hospital_top1);
+    let selected =
+        select_best_relaxed_candidate(request, candidate_pool.clone(), hospital_candidates, hospital_anchors).or_else(
+            || {
+                dedup_relaxed_candidates(candidate_pool)
+                    .into_iter()
+                    .filter(|candidate| {
+                        request_location_match_level(
+                            request.province.as_deref(),
+                            request.city.as_deref(),
+                            request.district.as_deref(),
+                            &candidate.payload,
+                        ) != LocationMatchLevel::Conflict
+                    })
+                    .next()
+                    .map(|mut candidate| {
+                        candidate.source = RELAXED_SOFT_TOP1_SOURCE.to_string();
+                        candidate
+                    })
+            },
+        );
     debug_print!(
         "[best_effort] selected={:?}",
         selected.as_ref().map(|candidate| format!(
@@ -958,9 +1069,11 @@ fn best_effort_insurer_hospital_candidate(
 fn select_best_relaxed_candidate(
     request: &InsurerHospitalResolveRequest,
     candidates: Vec<InsurerHospitalSearchCandidate>,
-    hospital_top1: Option<&HospitalCandidate>,
+    hospital_candidates: &[HospitalCandidate],
+    hospital_anchors: &[HospitalAnchor],
 ) -> Option<InsurerHospitalSearchCandidate> {
-    let mut ranked = rank_relaxed_candidates(request, hospital_top1, candidates);
+    let mut ranked = rank_relaxed_candidates(request, hospital_candidates, hospital_anchors, candidates);
+    ranked.truncate(RELAXED_FINALIST_LIMIT);
     let top = ranked.first()?;
     let decision = decide_relaxed_top_candidate(top, ranked.get(1));
     if decision == AcceptState::Reject {
@@ -989,6 +1102,33 @@ fn dedup_relaxed_candidates(candidates: Vec<InsurerHospitalSearchCandidate>) -> 
 
 #[cfg(feature = "search")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum HospitalAnchorKind {
+    Alias,
+    Canonical,
+}
+
+#[cfg(feature = "search")]
+#[derive(Debug, Clone)]
+struct HospitalAnchor {
+    hospital_rank: usize,
+    hospital_score: u8,
+    hospital_name: String,
+    kind: HospitalAnchorKind,
+}
+
+#[cfg(feature = "search")]
+#[derive(Debug, Clone)]
+struct RelaxedAnchorMatch {
+    hospital_rank: usize,
+    hospital_score: u8,
+    anchor_name: String,
+    anchor_kind: HospitalAnchorKind,
+    strength: NameMatchStrength,
+    safe_match: bool,
+}
+
+#[cfg(feature = "search")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum AliasMatchKind {
     None,
     Safe,
@@ -1004,21 +1144,23 @@ struct RelaxedRankedCandidate {
     safe_hospital_match: bool,
     metadata_consistent: bool,
     location_match_level: LocationMatchLevel,
+    best_anchor_match: Option<RelaxedAnchorMatch>,
 }
 
 #[cfg(feature = "search")]
 fn rank_relaxed_candidates(
     request: &InsurerHospitalResolveRequest,
-    hospital_top1: Option<&HospitalCandidate>,
+    hospital_candidates: &[HospitalCandidate],
+    hospital_anchors: &[HospitalAnchor],
     candidates: Vec<InsurerHospitalSearchCandidate>,
 ) -> Vec<RelaxedRankedCandidate> {
     let mut ranked = dedup_relaxed_candidates(candidates)
         .into_iter()
-        .map(|candidate| build_relaxed_ranked_candidate(request, hospital_top1, candidate))
+        .map(|candidate| build_relaxed_ranked_candidate(request, hospital_candidates, hospital_anchors, candidate))
         .filter(|candidate| candidate.accept_state != AcceptState::Reject)
         .collect::<Vec<_>>();
 
-    ranked.sort_by(|left, right| compare_relaxed_ranked_candidates(request, hospital_top1, left, right));
+    ranked.sort_by(|left, right| compare_relaxed_ranked_candidates(request, left, right));
     ranked
 }
 
@@ -1034,14 +1176,17 @@ fn accept_state_rank(state: AcceptState) -> u8 {
 #[cfg(feature = "search")]
 fn build_relaxed_ranked_candidate(
     request: &InsurerHospitalResolveRequest,
-    hospital_top1: Option<&HospitalCandidate>,
+    hospital_candidates: &[HospitalCandidate],
+    hospital_anchors: &[HospitalAnchor],
     candidate: InsurerHospitalSearchCandidate,
 ) -> RelaxedRankedCandidate {
     let safe_query_match = candidate_matches_query_safely(&request.name, &candidate);
-    let safe_hospital_match = hospital_top1
-        .map(|hospital| candidate_matches_hospital_safely(&candidate, hospital))
-        .unwrap_or(false);
-    let metadata_consistent = relaxed_candidate_metadata_consistent(&candidate, hospital_top1);
+    let best_anchor_match = best_anchor_match_for_candidate(&candidate, hospital_anchors);
+    let safe_hospital_match = hospital_candidates
+        .iter()
+        .any(|hospital| candidate_matches_hospital_safely(&candidate, hospital))
+        || best_anchor_match.as_ref().is_some_and(|matched| matched.safe_match);
+    let metadata_consistent = relaxed_candidate_metadata_consistent(&candidate, hospital_candidates);
     let location_match_level = request_location_match_level(
         request.province.as_deref(),
         request.city.as_deref(),
@@ -1054,23 +1199,27 @@ fn build_relaxed_ranked_candidate(
         safe_query_match,
         safe_hospital_match,
         metadata_consistent,
+        best_anchor_match.as_ref(),
     );
 
     RelaxedRankedCandidate {
-        alias_match_kind: candidate_alias_match_kind(&request.name, &candidate),
+        alias_match_kind: best_anchor_match
+            .as_ref()
+            .map(anchor_match_alias_kind)
+            .unwrap_or_else(|| candidate_alias_match_kind(&request.name, &candidate)),
         candidate,
         accept_state,
         safe_query_match,
         safe_hospital_match,
         metadata_consistent,
         location_match_level,
+        best_anchor_match,
     }
 }
 
 #[cfg(feature = "search")]
 fn compare_relaxed_ranked_candidates(
     request: &InsurerHospitalResolveRequest,
-    hospital_top1: Option<&HospitalCandidate>,
     left: &RelaxedRankedCandidate,
     right: &RelaxedRankedCandidate,
 ) -> std::cmp::Ordering {
@@ -1082,17 +1231,17 @@ fn compare_relaxed_ranked_candidates(
         .then_with(|| right.safe_hospital_match.cmp(&left.safe_hospital_match))
         .then_with(|| right.safe_query_match.cmp(&left.safe_query_match))
         .then_with(|| right.alias_match_kind.cmp(&left.alias_match_kind))
+        .then_with(|| compare_relaxed_anchor_matches(&right.best_anchor_match, &left.best_anchor_match))
         .then_with(|| right.location_match_level.cmp(&left.location_match_level))
         .then_with(|| right.metadata_consistent.cmp(&left.metadata_consistent))
         .then_with(|| compare_candidates_for_anchor_query(&request.name, &right.candidate, &left.candidate))
-        .then_with(|| {
-            hospital_top1
-                .map(|hospital| compare_candidates_for_anchor_query(&hospital.name, &right.candidate, &left.candidate))
-                .unwrap_or(std::cmp::Ordering::Equal)
-        })
         .then_with(|| right.candidate.score.total_cmp(&left.candidate.score))
         .then_with(|| left_name_len.cmp(&right_name_len))
-        .then_with(|| left.candidate.insurer_hospital_code.cmp(&right.candidate.insurer_hospital_code))
+        .then_with(|| {
+            left.candidate
+                .insurer_hospital_code
+                .cmp(&right.candidate.insurer_hospital_code)
+        })
         .then_with(|| left.candidate.id.cmp(&right.candidate.id))
 }
 
@@ -1102,6 +1251,7 @@ fn relaxed_candidate_accept_state(
     safe_query_match: bool,
     safe_hospital_match: bool,
     metadata_consistent: bool,
+    best_anchor_match: Option<&RelaxedAnchorMatch>,
 ) -> AcceptState {
     if location_match_level == LocationMatchLevel::Conflict {
         return AcceptState::Reject;
@@ -1110,17 +1260,16 @@ fn relaxed_candidate_accept_state(
     if (safe_query_match || safe_hospital_match) && metadata_consistent {
         return AcceptState::AutoAccept;
     }
-    if relaxed_candidate_location_gate(location_match_level, safe_hospital_match || safe_query_match) {
+    if best_anchor_match.is_some()
+        || relaxed_candidate_location_gate(location_match_level, safe_hospital_match || safe_query_match)
+    {
         return AcceptState::CandidateOnly;
     }
-    AcceptState::Reject
+    AcceptState::CandidateOnly
 }
 
 #[cfg(feature = "search")]
-fn relaxed_candidate_location_gate(
-    location_match_level: LocationMatchLevel,
-    safe_name_match: bool,
-) -> bool {
+fn relaxed_candidate_location_gate(location_match_level: LocationMatchLevel, safe_name_match: bool) -> bool {
     matches!(
         location_match_level,
         LocationMatchLevel::ExactDistrict | LocationMatchLevel::ExactCity
@@ -1148,6 +1297,77 @@ fn candidate_alias_match_kind(query: &str, candidate: &InsurerHospitalSearchCand
 }
 
 #[cfg(feature = "search")]
+fn anchor_match_alias_kind(anchor_match: &RelaxedAnchorMatch) -> AliasMatchKind {
+    match (
+        anchor_match.anchor_kind,
+        anchor_match.safe_match,
+        anchor_match.strength.exact_rank <= 1,
+    ) {
+        (HospitalAnchorKind::Alias, _, true) => AliasMatchKind::Exact,
+        (HospitalAnchorKind::Alias, true, _) => AliasMatchKind::Safe,
+        _ => AliasMatchKind::None,
+    }
+}
+
+#[cfg(feature = "search")]
+fn compare_relaxed_anchor_matches(
+    left: &Option<RelaxedAnchorMatch>,
+    right: &Option<RelaxedAnchorMatch>,
+) -> std::cmp::Ordering {
+    match (left, right) {
+        (Some(left), Some(right)) => right
+            .safe_match
+            .cmp(&left.safe_match)
+            .then_with(|| (right.strength.exact_rank <= 1).cmp(&(left.strength.exact_rank <= 1)))
+            .then_with(|| right.anchor_kind.cmp(&left.anchor_kind))
+            .then_with(|| right.strength.full_match.cmp(&left.strength.full_match))
+            .then_with(|| right.strength.match_count.cmp(&left.strength.match_count))
+            .then_with(|| {
+                right
+                    .strength
+                    .distinctive_match_count
+                    .cmp(&left.strength.distinctive_match_count)
+            })
+            .then_with(|| right.strength.group_edit_score.cmp(&left.strength.group_edit_score))
+            .then_with(|| right.strength.composite_score.cmp(&left.strength.composite_score))
+            .then_with(|| left.hospital_rank.cmp(&right.hospital_rank))
+            .then_with(|| right.hospital_score.cmp(&left.hospital_score))
+            .then_with(|| left.anchor_name.cmp(&right.anchor_name)),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => std::cmp::Ordering::Equal,
+    }
+}
+
+#[cfg(feature = "search")]
+fn candidate_matches_anchor_safely(anchor_name: &str, candidate: &InsurerHospitalSearchCandidate) -> bool {
+    query_candidate_is_exact_or_admin_light(anchor_name, candidate)
+        || is_absolutely_safe_hospital_conversion(anchor_name, &candidate.insurer_hospital_name)
+        || candidate
+            .standard_hospital_name
+            .as_deref()
+            .is_some_and(|name| is_absolutely_safe_hospital_conversion(anchor_name, name))
+}
+
+#[cfg(feature = "search")]
+fn best_anchor_match_for_candidate(
+    candidate: &InsurerHospitalSearchCandidate,
+    anchors: &[HospitalAnchor],
+) -> Option<RelaxedAnchorMatch> {
+    anchors
+        .iter()
+        .map(|anchor| RelaxedAnchorMatch {
+            hospital_rank: anchor.hospital_rank,
+            hospital_score: anchor.hospital_score,
+            anchor_name: anchor.hospital_name.clone(),
+            anchor_kind: anchor.kind,
+            strength: query_candidate_strength(&anchor.hospital_name, candidate),
+            safe_match: candidate_matches_anchor_safely(&anchor.hospital_name, candidate),
+        })
+        .max_by(|left, right| compare_relaxed_anchor_matches(&Some(left.clone()), &Some(right.clone())).reverse())
+}
+
+#[cfg(feature = "search")]
 fn relaxed_has_clear_safe_advantage(top: &RelaxedRankedCandidate, second: &RelaxedRankedCandidate) -> bool {
     (top.safe_query_match && !second.safe_query_match) || (top.safe_hospital_match && !second.safe_hospital_match)
 }
@@ -1159,28 +1379,36 @@ fn relaxed_has_clear_alias_advantage(top: &RelaxedRankedCandidate, second: &Rela
 
 #[cfg(feature = "search")]
 fn relaxed_has_clear_location_advantage(top: &RelaxedRankedCandidate, second: &RelaxedRankedCandidate) -> bool {
-    top.location_match_level > second.location_match_level
-        && top.location_match_level >= LocationMatchLevel::ExactCity
+    top.location_match_level > second.location_match_level && top.location_match_level >= LocationMatchLevel::ExactCity
 }
 
 #[cfg(feature = "search")]
 fn relaxed_has_clear_score_advantage(top: &RelaxedRankedCandidate, second: &RelaxedRankedCandidate) -> bool {
-    let score_margin = top.candidate.score - second.candidate.score;
-    score_margin >= 0.5 && top.metadata_consistent
+    let Some(top_anchor) = top.best_anchor_match.as_ref() else {
+        return top.candidate.score - second.candidate.score >= 0.5 && top.metadata_consistent;
+    };
+    let Some(second_anchor) = second.best_anchor_match.as_ref() else {
+        return true;
+    };
+
+    top_anchor.strength.composite_score - second_anchor.strength.composite_score >= 60
+        && (top_anchor.strength.match_count > second_anchor.strength.match_count
+            || top_anchor.strength.distinctive_match_count > second_anchor.strength.distinctive_match_count
+            || top_anchor.strength.group_edit_score - second_anchor.strength.group_edit_score >= 8)
 }
 
 #[cfg(feature = "search")]
-fn decide_relaxed_top_candidate(
-    top: &RelaxedRankedCandidate,
-    second: Option<&RelaxedRankedCandidate>,
-) -> AcceptState {
+fn decide_relaxed_top_candidate(top: &RelaxedRankedCandidate, second: Option<&RelaxedRankedCandidate>) -> AcceptState {
     if top.accept_state == AcceptState::Reject {
         return AcceptState::Reject;
     }
 
     let top_is_strong = top.safe_query_match
         || top.safe_hospital_match
-        || top.alias_match_kind >= AliasMatchKind::Safe;
+        || top.alias_match_kind >= AliasMatchKind::Safe
+        || top.best_anchor_match.as_ref().is_some_and(|matched| {
+            matched.safe_match || matched.strength.full_match || matched.strength.exact_rank <= 1
+        });
 
     let Some(second) = second else {
         return if top_is_strong && top.metadata_consistent {
@@ -1204,9 +1432,9 @@ fn decide_relaxed_top_candidate(
 #[cfg(feature = "search")]
 fn relaxed_candidate_metadata_consistent(
     candidate: &InsurerHospitalSearchCandidate,
-    hospital_top1: Option<&HospitalCandidate>,
+    hospital_candidates: &[HospitalCandidate],
 ) -> bool {
-    let Some(hospital) = hospital_top1 else {
+    let Some(hospital) = best_matching_hospital_candidate(candidate, hospital_candidates) else {
         return true;
     };
     let candidate_ownership = payload_text(&candidate.payload, &["ow", "ownership"]);
@@ -1237,6 +1465,9 @@ fn relaxed_candidate_metadata_consistent(
 
 #[cfg(feature = "search")]
 fn insurer_candidate_confidence_score(query: &str, candidate: &InsurerHospitalSearchCandidate) -> i32 {
+    if candidate.source == RELAXED_SOFT_TOP1_SOURCE {
+        return 50;
+    }
     if is_absolutely_safe_hospital_conversion(query, &candidate.insurer_hospital_name)
         || candidate
             .standard_hospital_name
@@ -1274,55 +1505,6 @@ fn empty_top1_record() -> InsurerHospitalResolveTop1Record {
     }
 }
 
-#[cfg(feature = "search")]
-fn push_hospital_query_seeds(queries: &mut Vec<String>, top1: &HospitalCandidate) {
-    push_unique_query(queries, &top1.name);
-    for value in parenthesized_name_variants(&top1.name) {
-        push_unique_query(queries, &value);
-    }
-    for alias in &top1.aliases {
-        push_unique_query(queries, alias);
-        for value in parenthesized_name_variants(alias) {
-            push_unique_query(queries, &value);
-        }
-    }
-}
-
-#[cfg(feature = "search")]
-fn parenthesized_name_variants(value: &str) -> Vec<String> {
-    let trimmed = value.trim();
-    if trimmed.is_empty() {
-        return Vec::new();
-    }
-
-    let mut variants = Vec::new();
-    for (open, close) in [('（', '）'), ('(', ')')] {
-        let Some(start) = trimmed.find(open) else {
-            continue;
-        };
-        let Some(end_rel) = trimmed[start + open.len_utf8()..].find(close) else {
-            continue;
-        };
-        let end = start + open.len_utf8() + end_rel;
-        let outer = trimmed[..start].trim();
-        if !outer.is_empty() {
-            variants.push(outer.to_string());
-        }
-        let inner = trimmed[start + open.len_utf8()..end].trim();
-        if inner.is_empty() {
-            continue;
-        }
-        for part in inner.split(['、', ',', '，']) {
-            let part = part.trim();
-            if !part.is_empty() {
-                variants.push(part.to_string());
-            }
-        }
-    }
-    variants
-}
-
-#[cfg(feature = "search")]
 fn push_unique_query(queries: &mut Vec<String>, value: &str) {
     let trimmed = value.trim();
     if trimmed.is_empty() || queries.iter().any(|existing| existing == trimmed) {
@@ -1635,7 +1817,10 @@ mod tests {
                 .candidates
                 .iter()
                 .take(3)
-                .map(|candidate| format!("{} score={} reasons={:?}", candidate.name, candidate.score, candidate.reasons))
+                .map(|candidate| format!(
+                    "{} score={} reasons={:?}",
+                    candidate.name, candidate.score, candidate.reasons
+                ))
                 .collect::<Vec<_>>()
         );
 
@@ -1665,7 +1850,10 @@ mod tests {
         );
 
         let t0 = Instant::now();
-        let fallback = fallback_insurer_hospital_candidates(&service, &request, hospital.candidates.first()).unwrap();
+        let hospital_candidates = super::retain_relaxed_hospital_candidates(&hospital.candidates);
+        let hospital_anchors = super::collect_relaxed_hospital_anchors(&hospital_candidates);
+        let fallback =
+            fallback_insurer_hospital_candidates(&service, &request, &hospital_candidates, &hospital_anchors).unwrap();
         eprintln!(
             "[debug][{case_name}] relaxed fallback candidates: {:.3}s top5={:?}",
             t0.elapsed().as_secs_f64(),
@@ -1734,6 +1922,22 @@ mod tests {
             InsurerHospitalResolveRequest {
                 insurer_id: "zj".to_string(),
                 name: "沧州市妇幼保健院".to_string(),
+                province: None,
+                city: None,
+                district: None,
+                limit: Some(5),
+            },
+        );
+    }
+
+    #[test]
+    #[ignore = "debug with local sample data"]
+    fn debug_sirentang_relaxed_with_local_data() {
+        debug_relaxed_trace_with_local_data(
+            "sirentang",
+            InsurerHospitalResolveRequest {
+                insurer_id: "zj".to_string(),
+                name: "北京市海淀区四仁堂中医院".to_string(),
                 province: None,
                 city: None,
                 district: None,

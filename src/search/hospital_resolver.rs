@@ -176,8 +176,12 @@ pub fn search_hospital_simple(
         if !seen.insert(doc.id.clone()) {
             continue;
         }
-        let location_match_level =
-            request_location_match_level(req.province.as_deref(), req.city.as_deref(), req.district.as_deref(), &doc.payload);
+        let location_match_level = request_location_match_level(
+            req.province.as_deref(),
+            req.city.as_deref(),
+            req.district.as_deref(),
+            &doc.payload,
+        );
         if matches!(location_match_level, HospitalLocationMatchLevel::Unknown)
             && req.province.is_some()
             && req.city.is_some()
@@ -231,20 +235,20 @@ pub fn search_hospital_simple(
         candidates.push((
             location_match_level,
             HospitalCandidate {
-            id: doc.id,
-            name: doc.canonical_name,
-            aliases: doc.aliases,
-            confidence: (score as f32) / 100.0,
-            score,
-            match_details: HospitalMatchDetails {
-                name_match,
-                alias_match,
-                province_match,
-                city_match,
+                id: doc.id,
+                name: doc.canonical_name,
+                aliases: doc.aliases,
+                confidence: (score as f32) / 100.0,
+                score,
+                match_details: HospitalMatchDetails {
+                    name_match,
+                    alias_match,
+                    province_match,
+                    city_match,
+                },
+                reasons,
+                payload: doc.payload,
             },
-            reasons,
-            payload: doc.payload,
-        },
         ));
     }
 
@@ -314,8 +318,12 @@ fn score_candidates(
         if !seen.insert(doc.id.clone()) {
             continue;
         }
-        let location_match_level =
-            request_location_match_level(req.province.as_deref(), req.city.as_deref(), req.district.as_deref(), &doc.payload);
+        let location_match_level = request_location_match_level(
+            req.province.as_deref(),
+            req.city.as_deref(),
+            req.district.as_deref(),
+            &doc.payload,
+        );
         if matches!(location_match_level, HospitalLocationMatchLevel::Unknown)
             && req.province.is_some()
             && req.city.is_some()
@@ -410,20 +418,20 @@ fn score_candidates(
         candidates.push((
             location_match_level,
             HospitalCandidate {
-            id: doc.id,
-            name: doc.canonical_name,
-            aliases: doc.aliases,
-            confidence: (rounded as f32) / 100.0,
-            score: rounded,
-            match_details: HospitalMatchDetails {
-                name_match,
-                alias_match,
-                province_match,
-                city_match,
+                id: doc.id,
+                name: doc.canonical_name,
+                aliases: doc.aliases,
+                confidence: (rounded as f32) / 100.0,
+                score: rounded,
+                match_details: HospitalMatchDetails {
+                    name_match,
+                    alias_match,
+                    province_match,
+                    city_match,
+                },
+                reasons,
+                payload: doc.payload,
             },
-            reasons,
-            payload: doc.payload,
-        },
         ));
     }
 
@@ -743,7 +751,10 @@ pub fn validate_request(req: &HospitalNormalizeRequest) -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{effective_hospital_query_variants, hospital_query_variants, hospital_query_variants_with_tier, HospitalQueryVariantTier};
+    use super::{
+        effective_hospital_query_variants, hospital_query_variants, hospital_query_variants_with_tier,
+        HospitalQueryVariantTier,
+    };
 
     #[test]
     fn test_hospital_query_variants_strip_branch_suffix() {

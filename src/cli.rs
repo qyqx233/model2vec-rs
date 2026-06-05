@@ -12,8 +12,8 @@ use crate::search::{
     bm25::SearchService,
     document_import::InputFormat,
     domain::SearchDomain,
-    hospital_terms::{mine_hospital_terms, parse_input_format, validate_term_mining_input},
     hospital_terms::{generate_hospital_jieba_dict, write_hospital_jieba_dict},
+    hospital_terms::{mine_hospital_terms, parse_input_format, validate_term_mining_input},
     settings::SearchSettings,
 };
 
@@ -220,7 +220,10 @@ pub fn run() -> Result<()> {
             let report = mine_hospital_terms(&input, format, min_doc_freq, top_k, max_ngram, !no_aliases)?;
             match output {
                 Some(path) => write_output(&report, Some(path))?,
-                None => println!("{}", serde_json::to_string_pretty(&report).context("failed to render JSON")?),
+                None => println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).context("failed to render JSON")?
+                ),
             }
         }
         #[cfg(feature = "search")]
@@ -240,11 +243,7 @@ pub fn run() -> Result<()> {
             if let Some(path) = report_output {
                 write_output(&report, Some(path))?;
             } else {
-                println!(
-                    "generated {} entries into {}",
-                    report.entries.len(),
-                    output.display()
-                );
+                println!("generated {} entries into {}", report.entries.len(), output.display());
             }
         }
     }

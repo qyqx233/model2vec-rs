@@ -24,10 +24,9 @@ mod store;
 
 use ids::{is_no_hospital_code, map_doc_id, normalize_text, payload_text, text_value};
 pub use import::import_from_file;
+pub(crate) use model::AcceptState;
 pub(crate) use model::LocationMatchLevel;
 pub(crate) use model::QueryVariantTier;
-pub(crate) use model::AcceptState;
-use model::{PreferredContext, QueryVariant};
 pub use model::{
     InsurerHospitalMapImportRequest, InsurerHospitalMapImportResponse, InsurerHospitalMapLookup,
     InsurerHospitalMapRecord, InsurerHospitalResolveRequest, InsurerHospitalResolveResponse,
@@ -35,6 +34,7 @@ pub use model::{
     InsurerHospitalSimpleSearchRequest, ManualConfirmRequest, UpsertNoHospitalBatchRequest,
     UpsertNoHospitalBatchResponse, UpsertNoHospitalRequest,
 };
+use model::{PreferredContext, QueryVariant};
 pub use resolve::resolve_insurer_hospital;
 pub use search_api::{search_insurer_hospitals, search_insurer_hospitals_simple};
 use store::hospital_doc;
@@ -247,9 +247,7 @@ fn filtered_candidate_with_search_service(
 }
 
 fn insurer_hospital_code_from_doc(doc: &SearchDocument) -> String {
-    ids::split_doc_id(&doc.id)
-        .map(|(_, code)| code)
-        .unwrap_or_default()
+    ids::split_doc_id(&doc.id).map(|(_, code)| code).unwrap_or_default()
 }
 
 fn standard_hospital_name_from_doc(doc: &SearchDocument) -> Option<String> {
@@ -2056,17 +2054,17 @@ fn group_edit_similarity(query: &str, candidate_name: &str) -> i32 {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct NameMatchStrength {
-    exact_rank: u8,
-    full_match: bool,
-    match_count: i32,
-    total_count: i32,
-    distinctive_match_count: i32,
-    distinctive_total_count: i32,
-    rule_score: i32,
-    edit_similarity: i32,
-    group_edit_score: i32,
-    composite_score: i32,
+pub(crate) struct NameMatchStrength {
+    pub(crate) exact_rank: u8,
+    pub(crate) full_match: bool,
+    pub(crate) match_count: i32,
+    pub(crate) total_count: i32,
+    pub(crate) distinctive_match_count: i32,
+    pub(crate) distinctive_total_count: i32,
+    pub(crate) rule_score: i32,
+    pub(crate) edit_similarity: i32,
+    pub(crate) group_edit_score: i32,
+    pub(crate) composite_score: i32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2152,7 +2150,7 @@ fn name_match_strength(query: &str, candidate_names: &[&str]) -> NameMatchStreng
     }
 }
 
-fn query_candidate_strength(query: &str, candidate: &InsurerHospitalSearchCandidate) -> NameMatchStrength {
+pub(crate) fn query_candidate_strength(query: &str, candidate: &InsurerHospitalSearchCandidate) -> NameMatchStrength {
     let candidate_names = candidate_name_values_from_result(candidate);
     name_match_strength(query, &candidate_names)
 }

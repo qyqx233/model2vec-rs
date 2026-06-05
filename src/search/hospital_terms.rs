@@ -385,8 +385,7 @@ pub fn write_hospital_jieba_dict(path: &Path, report: &HospitalJiebaDictReport) 
     for entry in &report.entries {
         lines.push(entry.term.clone());
     }
-    std::fs::write(path, lines.join("\n") + "\n")
-        .with_context(|| format!("failed to write {}", path.display()))
+    std::fs::write(path, lines.join("\n") + "\n").with_context(|| format!("failed to write {}", path.display()))
 }
 
 fn build_dict_entry(baseline: &Jieba, term: HospitalTermStat) -> Option<HospitalJiebaDictEntry> {
@@ -442,7 +441,10 @@ mod tests {
         .expect("write second row");
 
         let report = mine_hospital_terms(file.path(), Some(InputFormat::Jsonl), 1, 0, 3, true).expect("mine terms");
-        assert!(report.terms.iter().any(|item| item.term == "妇幼保健" && item.kind == "token"));
+        assert!(report
+            .terms
+            .iter()
+            .any(|item| item.term == "妇幼保健" && item.kind == "token"));
         assert!(report.terms.iter().any(|item| item.kind == "2gram"));
     }
 
