@@ -1,4 +1,10 @@
-use std::{fs, path::Path, path::PathBuf};
+use std::{
+    collections::HashMap,
+    fs,
+    path::Path,
+    path::PathBuf,
+    sync::{Arc, Mutex, OnceLock},
+};
 
 use anyhow::{anyhow, bail, Context};
 use medical_search_sqlite::{HospitalStore, InsurerHospitalStore, SqliteDocument};
@@ -12,10 +18,13 @@ use crate::search::{
 
 use super::convert::{search_document_from_sqlite, sqlite_document_from_search};
 
+#[derive(Clone)]
 pub(super) enum SqliteStore {
-    Hospital(HospitalStore),
-    Insurer(InsurerHospitalStore),
+    Hospital(Arc<HospitalStore>),
+    Insurer(Arc<InsurerHospitalStore>),
 }
+
+type SqliteStoreCache = HashMap<(SearchDomain, PathBuf), SqliteStore>;
 
 pub(crate) fn present_on_disk(settings: &SearchSettings, domain: SearchDomain) -> bool {
     sqlite_db_path(settings, domain).exists()
@@ -205,11 +214,11 @@ fn rebuild_from_documents_inner(
             let store = InsurerHospitalStore::create_in_dir(&staging_index_dir)?;
             store.rebuild_insurer_hospital_documents_from_documents(&sqlite_docs)?;
         }
-        _ => unreachable!("unsupported sqlite backend domain"),
     }
 
     let live_index_dir = settings.sqlite_index_dir(domain);
     replace_dir_atomically(&staging_index_dir, &live_index_dir)?;
+    invalidate_cached_stores_for_sqlite_path(&sqlite_db_path(settings, domain));
     if staging_dir.exists() {
         fs::remove_dir_all(&staging_dir).context("failed to remove sqlite staging root")?;
     }
@@ -222,30 +231,143 @@ fn rebuild_from_documents_inner(
 }
 
 pub(super) fn open_existing_store(settings: &SearchSettings, domain: SearchDomain) -> anyhow::Result<SqliteStore> {
-    let index_dir = settings.sqlite_index_dir(domain);
-    if !sqlite_db_path(settings, domain).exists() {
+    let sqlite_path = sqlite_db_path(settings, domain);
+    if !sqlite_path.exists() {
         bail!("sqlite index is not loaded for domain {}", domain.as_str());
     }
-    match domain {
-        SearchDomain::Hospital => Ok(SqliteStore::Hospital(HospitalStore::open_in_dir(&index_dir)?)),
-        SearchDomain::InsurerHospital => Ok(SqliteStore::Insurer(InsurerHospitalStore::open_in_dir(&index_dir)?)),
-        _ => unreachable!("unsupported sqlite backend domain"),
+
+    let key = (domain, sqlite_path);
+    let cache = sqlite_store_cache();
+    {
+        let guard = cache.lock().expect("sqlite store cache lock poisoned");
+        if let Some(store) = guard.get(&key) {
+            return Ok(store.clone());
+        }
     }
+
+    let index_dir = settings.sqlite_index_dir(domain);
+    let store = match domain {
+        SearchDomain::Hospital => SqliteStore::Hospital(Arc::new(HospitalStore::open_in_dir(&index_dir)?)),
+        SearchDomain::InsurerHospital => SqliteStore::Insurer(Arc::new(InsurerHospitalStore::open_in_dir(&index_dir)?)),
+    };
+
+    let mut guard = cache.lock().expect("sqlite store cache lock poisoned");
+    Ok(guard.entry(key).or_insert_with(|| store.clone()).clone())
 }
 
 fn open_or_create_store(settings: &SearchSettings, domain: SearchDomain) -> anyhow::Result<SqliteStore> {
-    let index_dir = settings.sqlite_index_dir(domain);
-    if sqlite_db_path(settings, domain).exists() {
-        open_existing_store(settings, domain)
-    } else {
-        match domain {
-            SearchDomain::Hospital => Ok(SqliteStore::Hospital(HospitalStore::create_in_dir(&index_dir)?)),
-            SearchDomain::InsurerHospital => Ok(SqliteStore::Insurer(InsurerHospitalStore::create_in_dir(&index_dir)?)),
-            _ => unreachable!("unsupported sqlite backend domain"),
+    let sqlite_path = sqlite_db_path(settings, domain);
+    if sqlite_path.exists() {
+        return open_existing_store(settings, domain);
+    }
+
+    let key = (domain, sqlite_path);
+    let cache = sqlite_store_cache();
+    {
+        let guard = cache.lock().expect("sqlite store cache lock poisoned");
+        if let Some(store) = guard.get(&key) {
+            return Ok(store.clone());
         }
     }
+
+    let index_dir = settings.sqlite_index_dir(domain);
+    let store = match domain {
+        SearchDomain::Hospital => SqliteStore::Hospital(Arc::new(HospitalStore::create_in_dir(&index_dir)?)),
+        SearchDomain::InsurerHospital => SqliteStore::Insurer(Arc::new(InsurerHospitalStore::create_in_dir(&index_dir)?)),
+    };
+
+    let mut guard = cache.lock().expect("sqlite store cache lock poisoned");
+    Ok(guard.entry(key).or_insert_with(|| store.clone()).clone())
 }
 
 fn sqlite_db_path(settings: &SearchSettings, domain: SearchDomain) -> PathBuf {
     settings.sqlite_index_dir(domain).join("index.sqlite3")
+}
+
+fn sqlite_store_cache() -> &'static Mutex<SqliteStoreCache> {
+    static CACHE: OnceLock<Mutex<SqliteStoreCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn invalidate_cached_stores_for_sqlite_path(sqlite_path: &Path) {
+    let cache = sqlite_store_cache();
+    let mut guard = cache.lock().expect("sqlite store cache lock poisoned");
+    guard.retain(|(_, path), _| path != sqlite_path);
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::tempdir;
+
+    use super::*;
+    use crate::search::{bm25::SearchService, settings::SearchSettings};
+
+    #[test]
+    fn test_open_existing_store_reuses_cached_store_instances() {
+        let temp = tempdir().unwrap();
+        let settings = SearchSettings::new(temp.path().to_path_buf());
+        let service = SearchService::new(settings.clone());
+        service.load_existing().unwrap();
+
+        let hospital_doc = SearchDocument {
+            id: "h1".to_string(),
+            domain: SearchDomain::Hospital,
+            canonical_name: "测试医院".to_string(),
+            aliases: vec!["测试医院".to_string()],
+            payload: serde_json::json!({}),
+        };
+        let insurer_doc = SearchDocument {
+            id: "zj\tA001".to_string(),
+            domain: SearchDomain::InsurerHospital,
+            canonical_name: "测试保司医院".to_string(),
+            aliases: Vec::new(),
+            payload: serde_json::json!({"insurer_id":"zj"}),
+        };
+
+        service.upsert_document(hospital_doc).unwrap();
+        service.upsert_document(insurer_doc).unwrap();
+
+        let first_hospital = open_existing_store(&settings, SearchDomain::Hospital).unwrap();
+        let second_hospital = open_existing_store(&settings, SearchDomain::Hospital).unwrap();
+        let first_insurer = open_existing_store(&settings, SearchDomain::InsurerHospital).unwrap();
+        let second_insurer = open_existing_store(&settings, SearchDomain::InsurerHospital).unwrap();
+
+        match (first_hospital, second_hospital) {
+            (SqliteStore::Hospital(left), SqliteStore::Hospital(right)) => assert!(Arc::ptr_eq(&left, &right)),
+            _ => panic!("unexpected hospital store variants"),
+        }
+
+        match (first_insurer, second_insurer) {
+            (SqliteStore::Insurer(left), SqliteStore::Insurer(right)) => assert!(Arc::ptr_eq(&left, &right)),
+            _ => panic!("unexpected insurer store variants"),
+        }
+    }
+
+    #[test]
+    fn test_invalidate_cached_stores_for_sqlite_path_drops_existing_entries() {
+        let temp = tempdir().unwrap();
+        let settings = SearchSettings::new(temp.path().to_path_buf());
+        let service = SearchService::new(settings.clone());
+        service.load_existing().unwrap();
+
+        service
+            .upsert_document(SearchDocument {
+                id: "h1".to_string(),
+                domain: SearchDomain::Hospital,
+                canonical_name: "测试医院".to_string(),
+                aliases: vec!["测试医院".to_string()],
+                payload: serde_json::json!({}),
+            })
+            .unwrap();
+
+        let sqlite_path = sqlite_db_path(&settings, SearchDomain::Hospital);
+        let first = open_existing_store(&settings, SearchDomain::Hospital).unwrap();
+        invalidate_cached_stores_for_sqlite_path(&sqlite_path);
+        let second = open_existing_store(&settings, SearchDomain::Hospital).unwrap();
+
+        match (first, second) {
+            (SqliteStore::Hospital(left), SqliteStore::Hospital(right)) => assert!(!Arc::ptr_eq(&left, &right)),
+            _ => panic!("unexpected hospital store variants"),
+        }
+    }
 }

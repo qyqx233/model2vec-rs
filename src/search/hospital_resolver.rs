@@ -183,7 +183,7 @@ pub fn search_hospital_single_query(
         },
     )?;
 
-    let max_tantivy_score = result.hits.iter().map(|hit| hit.score).fold(0.0_f32, f32::max).max(1.0);
+    let max_recall_score = result.hits.iter().map(|hit| hit.score).fold(0.0_f32, f32::max).max(1.0);
     let mut seen = HashSet::new();
     let mut candidates = Vec::new();
     for hit in result.hits {
@@ -239,7 +239,7 @@ pub fn search_hospital_single_query(
             reasons.push("same_district".to_string());
         }
 
-        let mut score = ((hit.score / max_tantivy_score) * 100.0).clamp(0.0, 100.0);
+        let mut score = ((hit.score / max_recall_score) * 100.0).clamp(0.0, 100.0);
         score += match location_match_level {
             HospitalLocationMatchLevel::ExactDistrict => 6.0,
             HospitalLocationMatchLevel::ExactCity => 3.0,
@@ -389,7 +389,7 @@ fn score_candidates(
     variants: &[String],
     hits: Vec<AgentSearchHit>,
 ) -> Vec<HospitalCandidate> {
-    let max_tantivy_score = hits.iter().map(|hit| hit.score).fold(0.0_f32, f32::max).max(1.0);
+    let max_recall_score = hits.iter().map(|hit| hit.score).fold(0.0_f32, f32::max).max(1.0);
     let variant_set: HashSet<&str> = variants.iter().map(String::as_str).collect();
     let mut seen = HashSet::new();
     let mut candidates = Vec::new();
@@ -413,7 +413,7 @@ fn score_candidates(
             continue;
         }
 
-        let mut score = 20.0 + 25.0 * (hit.score / max_tantivy_score);
+        let mut score = 20.0 + 25.0 * (hit.score / max_recall_score);
         let mut exactish = false;
         let mut reasons = Vec::new();
         let canonical = normalize_hospital_text(&doc.canonical_name);

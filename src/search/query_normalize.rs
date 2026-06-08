@@ -22,11 +22,8 @@ pub fn normalize_query(domain: SearchDomain, input: &str) -> String {
 }
 
 pub fn query_variants(domain: SearchDomain, input: &str) -> Vec<String> {
-    match domain {
-        SearchDomain::Hospital | SearchDomain::InsurerHospital => hospital_query_variants(input),
-        SearchDomain::Drug => single_value_variants(normalize_drug_name(input)),
-        SearchDomain::Consumable => single_value_variants(normalize_consumable_name(input)),
-    }
+    hospital_domain_only(domain);
+    hospital_query_variants(input)
 }
 
 pub fn normalize_document(domain: SearchDomain, canonical_name: &str, aliases: &[String]) -> NormalizedDocument {
@@ -57,23 +54,12 @@ pub fn normalize_document(domain: SearchDomain, canonical_name: &str, aliases: &
 }
 
 fn normalize_for_domain(domain: SearchDomain, input: &str) -> String {
-    match domain {
-        SearchDomain::Hospital | SearchDomain::InsurerHospital => normalize_hospital_name(input),
-        SearchDomain::Drug => normalize_drug_name(input),
-        SearchDomain::Consumable => normalize_consumable_name(input),
-    }
+    hospital_domain_only(domain);
+    normalize_hospital_name(input)
 }
 
 fn normalize_hospital_name(input: &str) -> String {
     compact_hospital_text(&normalize_basic(input))
-}
-
-fn normalize_drug_name(input: &str) -> String {
-    normalize_basic(input)
-}
-
-fn normalize_consumable_name(input: &str) -> String {
-    normalize_basic(input)
 }
 
 fn normalize_basic(input: &str) -> String {
@@ -106,28 +92,13 @@ fn normalize_basic(input: &str) -> String {
         .join(" ")
 }
 
-fn single_value_variants(value: String) -> Vec<String> {
-    if value.is_empty() {
-        Vec::new()
-    } else {
-        vec![value]
-    }
+fn document_alias_variants(domain: SearchDomain, canonical_name: &str, aliases: &[String]) -> Vec<String> {
+    hospital_domain_only(domain);
+    hospital_document_aliases(canonical_name, aliases)
 }
 
-fn document_alias_variants(domain: SearchDomain, canonical_name: &str, aliases: &[String]) -> Vec<String> {
-    match domain {
-        SearchDomain::Hospital | SearchDomain::InsurerHospital => hospital_document_aliases(canonical_name, aliases),
-        SearchDomain::Drug => aliases
-            .iter()
-            .map(|alias| normalize_drug_name(alias))
-            .filter(|alias| !alias.is_empty())
-            .collect(),
-        SearchDomain::Consumable => aliases
-            .iter()
-            .map(|alias| normalize_consumable_name(alias))
-            .filter(|alias| !alias.is_empty())
-            .collect(),
-    }
+fn hospital_domain_only(domain: SearchDomain) {
+    debug_assert!(matches!(domain, SearchDomain::Hospital | SearchDomain::InsurerHospital));
 }
 
 fn hospital_query_variants(input: &str) -> Vec<String> {

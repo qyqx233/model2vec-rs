@@ -1,6 +1,5 @@
 use std::{
-    collections::HashSet,
-    env, fs,
+    fs,
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -12,22 +11,15 @@ use crate::search::domain::SearchDomain;
 #[derive(Debug, Clone)]
 pub struct SearchSettings {
     pub data_dir: PathBuf,
-    sqlite_domains: HashSet<SearchDomain>,
 }
 
 impl SearchSettings {
     pub fn new(data_dir: PathBuf) -> Self {
-        Self {
-            data_dir,
-            sqlite_domains: sqlite_domains_from_env(),
-        }
+        Self { data_dir }
     }
 
-    pub fn with_sqlite_domains(data_dir: PathBuf, sqlite_domains: impl IntoIterator<Item = SearchDomain>) -> Self {
-        Self {
-            data_dir,
-            sqlite_domains: sqlite_domains.into_iter().collect(),
-        }
+    pub fn with_sqlite_domains(data_dir: PathBuf, _sqlite_domains: impl IntoIterator<Item = SearchDomain>) -> Self {
+        Self::new(data_dir)
     }
 
     pub fn default_dev() -> Self {
@@ -53,7 +45,6 @@ impl SearchSettings {
     pub fn sqlite_index_dir(&self, domain: SearchDomain) -> PathBuf {
         match domain {
             SearchDomain::Hospital | SearchDomain::InsurerHospital => self.data_dir.join("sqlite-hospital"),
-            _ => self.current_domain_dir(domain).join("sqlite"),
         }
     }
 
@@ -71,7 +62,7 @@ impl SearchSettings {
     }
 
     pub fn use_sqlite_backend(&self, domain: SearchDomain) -> bool {
-        self.sqlite_domains.contains(&domain)
+        matches!(domain, SearchDomain::Hospital | SearchDomain::InsurerHospital)
     }
 
     pub fn ensure_dirs(&self) -> anyhow::Result<()> {
@@ -84,19 +75,16 @@ impl SearchSettings {
     }
 }
 
-fn sqlite_domains_from_env() -> HashSet<SearchDomain> {
-    let mut domains = HashSet::new();
-    let Ok(raw) = env::var("MODEL2VEC_SQLITE_DOMAINS") else {
-        return domains;
-    };
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    for value in raw.split(',').map(str::trim).filter(|value| !value.is_empty()) {
-        if let Ok(domain) = value.parse::<SearchDomain>() {
-            domains.insert(domain);
-        }
+    #[test]
+    fn test_new_settings_default_to_sqlite_for_hospital_and_insurer() {
+        let settings = SearchSettings::new(PathBuf::from("local/data"));
+        assert!(settings.use_sqlite_backend(SearchDomain::Hospital));
+        assert!(settings.use_sqlite_backend(SearchDomain::InsurerHospital));
     }
-
-    domains
 }
 
 pub fn replace_dir_atomically(from: &Path, to: &Path) -> anyhow::Result<()> {

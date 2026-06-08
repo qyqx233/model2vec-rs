@@ -6,7 +6,6 @@ pub(crate) fn sqlite_document_from_search(doc: SearchDocument) -> SqliteDocument
     let aliases = match doc.domain {
         SearchDomain::Hospital => doc.aliases,
         SearchDomain::InsurerHospital => Vec::new(),
-        _ => unreachable!("unsupported sqlite backend domain"),
     };
 
     SqliteDocument {
@@ -21,7 +20,6 @@ pub(crate) fn search_document_from_sqlite(domain: SearchDomain, doc: SqliteDocum
     let aliases = match domain {
         SearchDomain::Hospital => doc.aliases,
         SearchDomain::InsurerHospital => Vec::new(),
-        _ => unreachable!("unsupported sqlite backend domain"),
     };
 
     SearchDocument {

@@ -163,6 +163,10 @@ pub(crate) fn read_routes() -> Router<Arc<SearchAppState>> {
             post(insurer_hospital_resolve_relaxed_handler),
         )
         .route(
+            "/v2/insurer-hospital/resolve-relaxed",
+            post(insurer_hospital_resolve_relaxed_v2_handler),
+        )
+        .route(
             "/insurer-hospital/resolve-relaxed",
             post(insurer_hospital_resolve_relaxed_v2_handler),
         )
@@ -405,9 +409,7 @@ async fn insurer_hospital_resolve_relaxed_v2_handler(
     State(state): State<Arc<SearchAppState>>,
     Json(body): Json<InsurerHospitalResolveRequestBody>,
 ) -> Result<Json<InsurerHospitalResolveTop1HandlerResponse>, (StatusCode, Json<ErrorResponse>)> {
-    let service = sqlite_v2_resolve_service(&state.service)
-        .map_err(|e| json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    handle_insurer_hospital_resolve_relaxed(service, body, true).await
+    handle_insurer_hospital_resolve_relaxed(Arc::clone(&state.service), body, true).await
 }
 
 #[cfg(feature = "search")]
@@ -463,33 +465,6 @@ async fn handle_insurer_hospital_resolve_relaxed(
             )))
         }
     }
-}
-
-#[cfg(feature = "search")]
-fn sqlite_v2_resolve_service(primary: &Arc<SearchService>) -> anyhow::Result<Arc<SearchService>> {
-    static CACHE: OnceLock<Mutex<HashMap<PathBuf, Arc<SearchService>>>> = OnceLock::new();
-
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    let data_dir = primary.settings().data_dir.clone();
-
-    {
-        let guard = cache.lock().expect("v2 resolve service cache lock poisoned");
-        if let Some(service) = guard.get(&data_dir) {
-            return Ok(Arc::clone(service));
-        }
-    }
-
-    let settings = crate::search::settings::SearchSettings::with_sqlite_domains(
-        data_dir.clone(),
-        [SearchDomain::Hospital, SearchDomain::InsurerHospital],
-    );
-    let service = Arc::new(SearchService::new(settings));
-    service.load_existing()?;
-
-    let mut guard = cache.lock().expect("v2 resolve service cache lock poisoned");
-    Ok(Arc::clone(
-        guard.entry(data_dir).or_insert_with(|| Arc::clone(&service)),
-    ))
 }
 
 #[cfg(feature = "search")]
@@ -1013,6 +988,8 @@ fn fallback_insurer_hospital_candidates(
                 continue;
             }
             bm25_queries_used += 1;
+            #[cfg(debug_assertions)]
+            let query_t0 = std::time::Instant::now();
             let result = search_insurer_hospitals_single_query_without_rewrite(
                 search_service,
                 InsurerHospitalSingleQuerySearchRequest {
@@ -1023,6 +1000,25 @@ fn fallback_insurer_hospital_candidates(
                     district: district.clone(),
                 },
             )?;
+            debug_print!(
+                "[fallback] query_index={} relax_level={} query={:?} ctx=({:?},{:?},{:?}) elapsed={:.3}s top3={:?}",
+                query_index,
+                relax_level,
+                anchor.hospital_name,
+                province,
+                city,
+                district,
+                query_t0.elapsed().as_secs_f64(),
+                result
+                    .candidates
+                    .iter()
+                    .take(3)
+                    .map(|candidate| format!(
+                        "{}:{} score={:.2}",
+                        candidate.insurer_hospital_code, candidate.insurer_hospital_name, candidate.score
+                    ))
+                    .collect::<Vec<_>>()
+            );
             for candidate in result
                 .candidates
                 .into_iter()
@@ -1541,7 +1537,7 @@ mod tests {
 
     use super::{
         fallback_insurer_hospital_candidates, insurer_candidate_confidence_score, resolve_relaxed_top1,
-        resolve_relaxed_top1_with_sqlite_answers, sqlite_v2_resolve_service,
+        resolve_relaxed_top1_with_sqlite_answers,
     };
 
     #[test]
@@ -1980,9 +1976,8 @@ mod tests {
 
     fn debug_relaxed_trace_with_current_runtime_data(case_name: &str, request: InsurerHospitalResolveRequest) {
         let settings = SearchSettings::new(PathBuf::from("local/data"));
-        let primary = Arc::new(SearchService::new(settings));
-        primary.load_existing().unwrap();
-        let service = sqlite_v2_resolve_service(&primary).unwrap();
+        let service = Arc::new(SearchService::new(settings));
+        service.load_existing().unwrap();
 
         let t0 = Instant::now();
         let hospital = normalize_hospital(
@@ -2138,6 +2133,22 @@ mod tests {
             InsurerHospitalResolveRequest {
                 insurer_id: "zj".to_string(),
                 name: "苏州市立医院".to_string(),
+                province: None,
+                city: None,
+                district: None,
+                limit: Some(5),
+            },
+        );
+    }
+
+    #[test]
+    #[ignore = "debug with current local runtime data"]
+    fn debug_lugouqiao_wanheng_relaxed_with_current_runtime_data() {
+        debug_relaxed_trace_with_current_runtime_data(
+            "lugouqiao_wanheng",
+            InsurerHospitalResolveRequest {
+                insurer_id: "zj".to_string(),
+                name: "北京市丰台区卢沟桥街道假日万恒社区卫生服务站".to_string(),
                 province: None,
                 city: None,
                 district: None,

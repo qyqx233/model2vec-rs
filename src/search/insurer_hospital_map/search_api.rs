@@ -124,7 +124,9 @@ pub(crate) fn recall_insurer_hospital_documents(
         .min(SearchDomain::InsurerHospital.config().max_limit);
 
     let mut recalled: HashMap<String, (f32, SearchDocument)> = HashMap::new();
-    for query in query_variants {
+    for (variant_index, query) in query_variants.iter().enumerate() {
+        #[cfg(debug_assertions)]
+        let variant_t0 = std::time::Instant::now();
         let result = search_service.search_for_agent(
             SearchDomain::InsurerHospital,
             SearchQuery {
@@ -132,6 +134,15 @@ pub(crate) fn recall_insurer_hospital_documents(
                 limit: recall_limit,
             },
         )?;
+        #[cfg(debug_assertions)]
+        eprintln!(
+            "[insurer_recall] insurer_id={} variant_index={} query={:?} elapsed={:.3}s raw_hits={}",
+            insurer_id,
+            variant_index,
+            query,
+            variant_t0.elapsed().as_secs_f64(),
+            result.hits.len()
+        );
         for hit in result.hits {
             if !insurer_id_matches(&insurer_id, &hit.document.payload) {
                 continue;
@@ -200,6 +211,8 @@ pub(crate) fn search_insurer_hospitals_inner_with_rewrite(
         .unwrap_or(SearchDomain::InsurerHospital.config().default_limit)
         .min(SearchDomain::InsurerHospital.config().max_limit)
         .max(1);
+    #[cfg(debug_assertions)]
+    let variant_build_t0 = std::time::Instant::now();
     let (strong_query_variants, query_variants) = if allow_query_rewrite {
         let tiered_query_variants = insurer_search_query_variants_with_context_tiered(&name, preferred_context);
         (
@@ -216,6 +229,18 @@ pub(crate) fn search_insurer_hospitals_inner_with_rewrite(
         let raw_only = vec![name.clone()];
         (raw_only.clone(), raw_only)
     };
+    #[cfg(debug_assertions)]
+    eprintln!(
+        "[insurer_search_inner] insurer_id={} allow_query_rewrite={} query={:?} variant_build_elapsed={:.3}s strong_count={} medium_count={} strong={:?} medium={:?}",
+        insurer_id,
+        allow_query_rewrite,
+        name,
+        variant_build_t0.elapsed().as_secs_f64(),
+        strong_query_variants.len(),
+        query_variants.len(),
+        strong_query_variants,
+        query_variants
+    );
     let has_distinctive_query = has_distinctive_query_variants(&query_variants);
     if !has_distinctive_query {
         return Ok(InsurerHospitalSearchResponse {
@@ -226,8 +251,20 @@ pub(crate) fn search_insurer_hospitals_inner_with_rewrite(
         });
     }
 
+    #[cfg(debug_assertions)]
+    let strong_recall_t0 = std::time::Instant::now();
     let recalled = recall_insurer_hospital_documents(search_service, &req, &strong_query_variants, preferred_context)?;
+    #[cfg(debug_assertions)]
+    eprintln!(
+        "[insurer_search_inner] insurer_id={} query={:?} strong_recall_elapsed={:.3}s recalled_docs={}",
+        insurer_id,
+        name,
+        strong_recall_t0.elapsed().as_secs_f64(),
+        recalled.len()
+    );
 
+    #[cfg(debug_assertions)]
+    let strong_rank_t0 = std::time::Instant::now();
     let mut ranked: Vec<RankedInsurerSearchDoc> = recalled
         .into_values()
         .filter_map(|(hit_score, doc)| {
@@ -279,9 +316,29 @@ pub(crate) fn search_insurer_hospitals_inner_with_rewrite(
             })
         })
         .collect();
+    #[cfg(debug_assertions)]
+    eprintln!(
+        "[insurer_search_inner] insurer_id={} query={:?} strong_rank_elapsed={:.3}s ranked={}",
+        insurer_id,
+        name,
+        strong_rank_t0.elapsed().as_secs_f64(),
+        ranked.len()
+    );
 
     if should_expand_to_medium_query_variants(&ranked) && query_variants != strong_query_variants {
+        #[cfg(debug_assertions)]
+        let medium_recall_t0 = std::time::Instant::now();
         let recalled = recall_insurer_hospital_documents(search_service, &req, &query_variants, preferred_context)?;
+        #[cfg(debug_assertions)]
+        eprintln!(
+            "[insurer_search_inner] insurer_id={} query={:?} medium_recall_elapsed={:.3}s recalled_docs={}",
+            insurer_id,
+            name,
+            medium_recall_t0.elapsed().as_secs_f64(),
+            recalled.len()
+        );
+        #[cfg(debug_assertions)]
+        let medium_rank_t0 = std::time::Instant::now();
         ranked = recalled
             .into_values()
             .filter_map(|(hit_score, doc)| {
@@ -333,8 +390,18 @@ pub(crate) fn search_insurer_hospitals_inner_with_rewrite(
                 })
             })
             .collect();
+        #[cfg(debug_assertions)]
+        eprintln!(
+            "[insurer_search_inner] insurer_id={} query={:?} medium_rank_elapsed={:.3}s ranked={}",
+            insurer_id,
+            name,
+            medium_rank_t0.elapsed().as_secs_f64(),
+            ranked.len()
+        );
     }
 
+    #[cfg(debug_assertions)]
+    let sort_t0 = std::time::Instant::now();
     ranked.sort_by(|left, right| {
         right
             .preferred_query_matched
@@ -354,7 +421,17 @@ pub(crate) fn search_insurer_hospitals_inner_with_rewrite(
             .then_with(|| right.hit_score.total_cmp(&left.hit_score))
             .then_with(|| left.doc.id.cmp(&right.doc.id))
     });
+    #[cfg(debug_assertions)]
+    eprintln!(
+        "[insurer_search_inner] insurer_id={} query={:?} sort_elapsed={:.3}s ranked={}",
+        insurer_id,
+        name,
+        sort_t0.elapsed().as_secs_f64(),
+        ranked.len()
+    );
 
+    #[cfg(debug_assertions)]
+    let gate_t0 = std::time::Instant::now();
     if let Some(best_location_bucket) = best_location_bucket_for_ranked(&ranked) {
         ranked.retain(|ranked| ranked.location_match_level == best_location_bucket);
     }
@@ -448,6 +525,13 @@ pub(crate) fn search_insurer_hospitals_inner_with_rewrite(
             )
         })
         .collect();
+    #[cfg(debug_assertions)]
+    eprintln!(
+        "[insurer_search_inner] insurer_id={} query={:?} gate_and_collect_elapsed={:.3}s",
+        insurer_id,
+        name,
+        gate_t0.elapsed().as_secs_f64()
+    );
 
     Ok(InsurerHospitalSearchResponse {
         insurer_id,

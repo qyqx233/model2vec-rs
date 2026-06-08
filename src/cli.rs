@@ -71,10 +71,10 @@ enum Commands {
         #[arg(short, long, default_value = "3000")]
         port: u16,
     },
-    /// Build or rebuild a BM25 search index from CSV or JSONL
+    /// Build or rebuild a search index from CSV or JSONL
     #[cfg(feature = "search")]
     BuildIndex {
-        /// Search domain: hospital, drug, consumable
+        /// Search domain: hospital, insurer-hospital
         #[arg(long)]
         domain: String,
         /// Input file path
