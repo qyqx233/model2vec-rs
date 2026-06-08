@@ -18,18 +18,24 @@ macro_rules! resolve_debug {
     };
 }
 
+use super::is_generic_no_hospital_document;
 use super::{
     classify_insurer_candidate_name_match, effective_query_variants, has_location_conflict,
     has_location_conflict_candidate, insurer_id_matches, insurer_search_query_variants_with_context,
-    insurer_search_query_variants_with_context_tiered, is_no_hospital_code, limit_insurer_bm25_queries,
-    preferred_group_overlap, preferred_query_rank, query_candidate_strength, query_group_rank,
-    request_location_match_level, resolve_candidate_has_explicit_ordinal_conflict, resolve_query_groups, text_value,
-    QueryVariantTier, ResolveGroupOutcome, ResolveQueryGroup, INSURER_CANDIDATE_SOURCE_NAME_SEARCH,
-    MAX_INSURER_BM25_QUERIES_PER_REQUEST, SIMPLE_SEARCH_LIMIT,
+    insurer_search_query_variants_with_context_tiered, limit_insurer_bm25_queries, preferred_group_overlap,
+    preferred_query_rank, query_candidate_strength, query_group_rank, request_location_match_level,
+    resolve_candidate_has_explicit_ordinal_conflict, resolve_query_groups, text_value, QueryVariantTier,
+    ResolveGroupOutcome, ResolveQueryGroup, INSURER_CANDIDATE_SOURCE_NAME_SEARCH, MAX_INSURER_BM25_QUERIES_PER_REQUEST,
+    SIMPLE_SEARCH_LIMIT,
 };
 use super::{compare_insurer_result_docs_for_query, distinctive_name_search_tokens};
-use super::{InsurerHospitalResolveRequest, InsurerHospitalSearchCandidate, InsurerHospitalSearchRequest};
-use super::{InsurerHospitalSearchResponse, InsurerHospitalSimpleSearchRequest, LocationMatchLevel, PreferredContext};
+use super::{
+    InsurerHospitalAgentSearchRequest, InsurerHospitalResolveRequest, InsurerHospitalSearchCandidate,
+    InsurerHospitalSearchRequest,
+};
+use super::{
+    InsurerHospitalSearchResponse, InsurerHospitalSingleQuerySearchRequest, LocationMatchLevel, PreferredContext,
+};
 
 struct RankedInsurerSearchDoc {
     preferred_query_matched: bool,
@@ -130,8 +136,7 @@ pub(crate) fn recall_insurer_hospital_documents(
             if !insurer_id_matches(&insurer_id, &hit.document.payload) {
                 continue;
             }
-            let code = super::insurer_hospital_code_from_doc(&hit.document);
-            if is_no_hospital_code(&code) {
+            if is_generic_no_hospital_document(&hit.document) {
                 continue;
             }
             if request_location_match_level(
@@ -172,6 +177,15 @@ pub(crate) fn search_insurer_hospitals_inner(
     req: InsurerHospitalSearchRequest,
     preferred_context: Option<&PreferredContext>,
 ) -> anyhow::Result<InsurerHospitalSearchResponse> {
+    search_insurer_hospitals_inner_with_rewrite(search_service, req, preferred_context, true)
+}
+
+pub(crate) fn search_insurer_hospitals_inner_with_rewrite(
+    search_service: &SearchService,
+    req: InsurerHospitalSearchRequest,
+    preferred_context: Option<&PreferredContext>,
+    allow_query_rewrite: bool,
+) -> anyhow::Result<InsurerHospitalSearchResponse> {
     let insurer_id = text_value(&req.insurer_id);
     if insurer_id.is_empty() {
         bail!("insurer_id is empty");
@@ -186,15 +200,22 @@ pub(crate) fn search_insurer_hospitals_inner(
         .unwrap_or(SearchDomain::InsurerHospital.config().default_limit)
         .min(SearchDomain::InsurerHospital.config().max_limit)
         .max(1);
-    let tiered_query_variants = insurer_search_query_variants_with_context_tiered(&name, preferred_context);
-    let strong_query_variants = limit_insurer_bm25_queries(
-        effective_query_variants(&tiered_query_variants, QueryVariantTier::Strong),
-        MAX_INSURER_BM25_QUERIES_PER_REQUEST,
-    );
-    let query_variants = limit_insurer_bm25_queries(
-        effective_query_variants(&tiered_query_variants, QueryVariantTier::Medium),
-        MAX_INSURER_BM25_QUERIES_PER_REQUEST,
-    );
+    let (strong_query_variants, query_variants) = if allow_query_rewrite {
+        let tiered_query_variants = insurer_search_query_variants_with_context_tiered(&name, preferred_context);
+        (
+            limit_insurer_bm25_queries(
+                effective_query_variants(&tiered_query_variants, QueryVariantTier::Strong),
+                MAX_INSURER_BM25_QUERIES_PER_REQUEST,
+            ),
+            limit_insurer_bm25_queries(
+                effective_query_variants(&tiered_query_variants, QueryVariantTier::Medium),
+                MAX_INSURER_BM25_QUERIES_PER_REQUEST,
+            ),
+        )
+    } else {
+        let raw_only = vec![name.clone()];
+        (raw_only.clone(), raw_only)
+    };
     let has_distinctive_query = has_distinctive_query_variants(&query_variants);
     if !has_distinctive_query {
         return Ok(InsurerHospitalSearchResponse {
@@ -759,9 +780,9 @@ pub fn search_insurer_hospitals(
     search_insurer_hospitals_inner(search_service, req, None)
 }
 
-pub fn search_insurer_hospitals_simple(
+pub fn search_insurer_hospitals_single_query(
     search_service: &SearchService,
-    req: InsurerHospitalSimpleSearchRequest,
+    req: InsurerHospitalSingleQuerySearchRequest,
 ) -> anyhow::Result<InsurerHospitalSearchResponse> {
     search_insurer_hospitals_inner(
         search_service,
@@ -775,4 +796,88 @@ pub fn search_insurer_hospitals_simple(
         },
         None,
     )
+}
+
+pub(crate) fn search_insurer_hospitals_single_query_without_rewrite(
+    search_service: &SearchService,
+    req: InsurerHospitalSingleQuerySearchRequest,
+) -> anyhow::Result<InsurerHospitalSearchResponse> {
+    search_insurer_hospitals_inner_with_rewrite(
+        search_service,
+        InsurerHospitalSearchRequest {
+            insurer_id: req.insurer_id,
+            name: req.name,
+            province: req.province,
+            city: req.city,
+            district: req.district,
+            limit: Some(SIMPLE_SEARCH_LIMIT),
+        },
+        None,
+        false,
+    )
+}
+
+pub fn search_insurer_hospitals_for_agent(
+    search_service: &SearchService,
+    req: InsurerHospitalAgentSearchRequest,
+) -> anyhow::Result<InsurerHospitalSearchResponse> {
+    let insurer_id = req.insurer_id;
+    let queries: Vec<String> = req
+        .queries
+        .into_iter()
+        .map(|query| query.trim().to_string())
+        .filter(|query| !query.is_empty())
+        .take(5)
+        .collect();
+    if queries.is_empty() {
+        bail!("queries is empty");
+    }
+
+    let mut by_id: HashMap<String, InsurerHospitalSearchCandidate> = HashMap::new();
+    for query in &queries {
+        let response = search_insurer_hospitals_inner(
+            search_service,
+            InsurerHospitalSearchRequest {
+                insurer_id: insurer_id.clone(),
+                name: query.clone(),
+                province: req.province.clone(),
+                city: req.city.clone(),
+                district: req.district.clone(),
+                limit: Some(SIMPLE_SEARCH_LIMIT),
+            },
+            None,
+        )?;
+        for candidate in response.candidates {
+            match by_id.get(&candidate.id) {
+                Some(existing)
+                    if existing.score > candidate.score
+                        || (existing.score == candidate.score
+                            && existing.insurer_hospital_name <= candidate.insurer_hospital_name) => {}
+                _ => {
+                    by_id.insert(candidate.id.clone(), candidate);
+                }
+            }
+        }
+    }
+
+    let mut candidates: Vec<InsurerHospitalSearchCandidate> = by_id.into_values().collect();
+    candidates.sort_by(|left, right| {
+        right
+            .score
+            .total_cmp(&left.score)
+            .then_with(|| left.insurer_hospital_name.cmp(&right.insurer_hospital_name))
+            .then_with(|| left.id.cmp(&right.id))
+    });
+    candidates.truncate(SIMPLE_SEARCH_LIMIT);
+
+    Ok(InsurerHospitalSearchResponse {
+        insurer_id,
+        query: queries.join(" | "),
+        normalized_query: queries
+            .iter()
+            .map(|query| normalize_query(SearchDomain::InsurerHospital, query))
+            .collect::<Vec<_>>()
+            .join(" | "),
+        candidates,
+    })
 }

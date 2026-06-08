@@ -70,8 +70,23 @@ pub struct HospitalNormalizeRequest {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-pub struct HospitalSimpleSearchRequest {
+pub struct HospitalSingleQuerySearchRequest {
     pub name: String,
+    #[serde(default)]
+    pub province: Option<String>,
+    #[serde(default)]
+    pub city: Option<String>,
+    #[serde(default)]
+    pub district: Option<String>,
+    #[serde(default)]
+    pub topn: Option<usize>,
+    #[serde(default)]
+    pub simple: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct HospitalAgentSearchRequest {
+    pub queries: Vec<String>,
     #[serde(default)]
     pub province: Option<String>,
     #[serde(default)]
@@ -148,9 +163,9 @@ pub fn normalize_hospital(
     })
 }
 
-pub fn search_hospital_simple(
+pub fn search_hospital_single_query(
     service: &SearchService,
-    req: HospitalSimpleSearchRequest,
+    req: HospitalSingleQuerySearchRequest,
 ) -> anyhow::Result<HospitalNormalizeResponse> {
     let limit = req
         .topn
@@ -267,6 +282,72 @@ pub fn search_hospital_simple(
     Ok(HospitalNormalizeResponse {
         query,
         normalized_query,
+        candidates,
+    })
+}
+
+pub fn search_hospital_for_agent(
+    service: &SearchService,
+    req: HospitalAgentSearchRequest,
+) -> anyhow::Result<HospitalNormalizeResponse> {
+    let limit = req
+        .topn
+        .unwrap_or(SIMPLE_SEARCH_LIMIT)
+        .min(SearchDomain::Hospital.config().max_limit)
+        .max(1);
+    let queries: Vec<String> = req
+        .queries
+        .into_iter()
+        .map(|query| query.trim().to_string())
+        .filter(|query| !query.is_empty())
+        .take(5)
+        .collect();
+    if queries.is_empty() {
+        anyhow::bail!("queries is empty");
+    }
+
+    let mut by_id: HashMap<String, HospitalCandidate> = HashMap::new();
+    for query in &queries {
+        let response = search_hospital_single_query(
+            service,
+            HospitalSingleQuerySearchRequest {
+                name: query.clone(),
+                province: req.province.clone(),
+                city: req.city.clone(),
+                district: req.district.clone(),
+                topn: Some(limit),
+                simple: false,
+            },
+        )?;
+        for candidate in response.candidates {
+            match by_id.get(&candidate.id) {
+                Some(existing)
+                    if existing.score > candidate.score
+                        || (existing.score == candidate.score && existing.confidence >= candidate.confidence) => {}
+                _ => {
+                    by_id.insert(candidate.id.clone(), candidate);
+                }
+            }
+        }
+    }
+
+    let mut candidates: Vec<HospitalCandidate> = by_id.into_values().collect();
+    candidates.sort_by(|left, right| {
+        right
+            .score
+            .cmp(&left.score)
+            .then_with(|| right.confidence.total_cmp(&left.confidence))
+            .then_with(|| left.name.cmp(&right.name))
+    });
+    candidates.truncate(limit);
+
+    Ok(HospitalNormalizeResponse {
+        query: queries.join(" | "),
+        normalized_query: queries
+            .iter()
+            .map(|query| normalize_hospital_text(query))
+            .collect::<Vec<_>>()
+            .join(" | "),
         candidates,
     })
 }

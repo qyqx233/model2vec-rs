@@ -3,8 +3,6 @@ use std::collections::HashSet;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::search::hospital_resolver::HospitalNormalizeResponse;
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InsurerHospitalMapRecord {
     pub insurer_id: String,
@@ -59,24 +57,27 @@ pub struct InsurerHospitalMapImportResponse {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-pub struct UpsertNoHospitalRequest {
-    pub insurer_id: String,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct UpsertNoHospitalBatchRequest {
-    pub insurer_ids: Vec<String>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct UpsertNoHospitalBatchResponse {
-    pub updated: usize,
-    pub insurer_ids: Vec<String>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
 pub struct ManualConfirmRequest {
     pub standard_hospital_id: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CreateMissingHospitalRequest {
+    pub insurer_id: String,
+    pub insurer_hospital_code: String,
+    pub insurer_hospital_name: String,
+    #[serde(default)]
+    pub standard_hospital_id: Option<String>,
+    #[serde(default)]
+    pub province: Option<String>,
+    #[serde(default)]
+    pub city: Option<String>,
+    #[serde(default)]
+    pub district: Option<String>,
+    #[serde(default)]
+    pub lv: Option<String>,
+    #[serde(default)]
+    pub ow: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -94,9 +95,21 @@ pub struct InsurerHospitalSearchRequest {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-pub struct InsurerHospitalSimpleSearchRequest {
+pub struct InsurerHospitalSingleQuerySearchRequest {
     pub insurer_id: String,
     pub name: String,
+    #[serde(default)]
+    pub province: Option<String>,
+    #[serde(default)]
+    pub city: Option<String>,
+    #[serde(default)]
+    pub district: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct InsurerHospitalAgentSearchRequest {
+    pub insurer_id: String,
+    pub queries: Vec<String>,
     #[serde(default)]
     pub province: Option<String>,
     #[serde(default)]
@@ -132,13 +145,14 @@ pub struct InsurerHospitalResolveResponse {
     pub insurer_id: String,
     pub query: String,
     pub fallback_used: bool,
-    pub hospital: HospitalNormalizeResponse,
+    pub hospital: crate::search::hospital_resolver::HospitalNormalizeResponse,
     pub insurer_hospital: InsurerHospitalSearchResponse,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct InsurerHospitalSearchCandidate {
     pub id: String,
+    pub canonical_code: String,
     pub insurer_hospital_code: String,
     pub insurer_hospital_name: String,
     pub standard_hospital_id: Option<String>,

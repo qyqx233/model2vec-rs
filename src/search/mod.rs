@@ -7,3 +7,4 @@ pub mod hospital_terms;
 pub mod insurer_hospital_map;
 pub mod query_normalize;
 pub mod settings;
+pub mod sqlite_backend;

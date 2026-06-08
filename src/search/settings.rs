@@ -1,5 +1,6 @@
 use std::{
-    fs,
+    collections::HashSet,
+    env, fs,
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -11,11 +12,22 @@ use crate::search::domain::SearchDomain;
 #[derive(Debug, Clone)]
 pub struct SearchSettings {
     pub data_dir: PathBuf,
+    sqlite_domains: HashSet<SearchDomain>,
 }
 
 impl SearchSettings {
     pub fn new(data_dir: PathBuf) -> Self {
-        Self { data_dir }
+        Self {
+            data_dir,
+            sqlite_domains: sqlite_domains_from_env(),
+        }
+    }
+
+    pub fn with_sqlite_domains(data_dir: PathBuf, sqlite_domains: impl IntoIterator<Item = SearchDomain>) -> Self {
+        Self {
+            data_dir,
+            sqlite_domains: sqlite_domains.into_iter().collect(),
+        }
     }
 
     pub fn default_dev() -> Self {
@@ -38,6 +50,13 @@ impl SearchSettings {
         self.current_domain_dir(domain).join("index")
     }
 
+    pub fn sqlite_index_dir(&self, domain: SearchDomain) -> PathBuf {
+        match domain {
+            SearchDomain::Hospital | SearchDomain::InsurerHospital => self.data_dir.join("sqlite-hospital"),
+            _ => self.current_domain_dir(domain).join("sqlite"),
+        }
+    }
+
     pub fn next_staging_dir(&self, domain: SearchDomain) -> PathBuf {
         let millis = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -51,12 +70,33 @@ impl SearchSettings {
         self.data_dir.join("insurer_hospital_map")
     }
 
+    pub fn use_sqlite_backend(&self, domain: SearchDomain) -> bool {
+        self.sqlite_domains.contains(&domain)
+    }
+
     pub fn ensure_dirs(&self) -> anyhow::Result<()> {
         fs::create_dir_all(self.domain_root()).context("failed to create domain root")?;
         fs::create_dir_all(self.staging_root()).context("failed to create staging root")?;
         fs::create_dir_all(self.insurer_map_dir()).context("failed to create insurer map directory")?;
+        fs::create_dir_all(self.sqlite_index_dir(SearchDomain::Hospital))
+            .context("failed to create hospital sqlite directory")?;
         Ok(())
     }
+}
+
+fn sqlite_domains_from_env() -> HashSet<SearchDomain> {
+    let mut domains = HashSet::new();
+    let Ok(raw) = env::var("MODEL2VEC_SQLITE_DOMAINS") else {
+        return domains;
+    };
+
+    for value in raw.split(',').map(str::trim).filter(|value| !value.is_empty()) {
+        if let Ok(domain) = value.parse::<SearchDomain>() {
+            domains.insert(domain);
+        }
+    }
+
+    domains
 }
 
 pub fn replace_dir_atomically(from: &Path, to: &Path) -> anyhow::Result<()> {

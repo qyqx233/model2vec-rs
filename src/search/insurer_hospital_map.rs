@@ -22,23 +22,26 @@ mod search_api;
 #[path = "insurer_hospital_map/store.rs"]
 mod store;
 
-use ids::{is_no_hospital_code, map_doc_id, normalize_text, payload_text, text_value};
+use ids::{is_generic_no_hospital_doc_id, map_doc_id, normalize_text, payload_text, text_value};
 pub use import::import_from_file;
 pub(crate) use model::AcceptState;
 pub(crate) use model::LocationMatchLevel;
 pub(crate) use model::QueryVariantTier;
 pub use model::{
-    InsurerHospitalMapImportRequest, InsurerHospitalMapImportResponse, InsurerHospitalMapLookup,
-    InsurerHospitalMapRecord, InsurerHospitalResolveRequest, InsurerHospitalResolveResponse,
-    InsurerHospitalSearchCandidate, InsurerHospitalSearchRequest, InsurerHospitalSearchResponse,
-    InsurerHospitalSimpleSearchRequest, ManualConfirmRequest, UpsertNoHospitalBatchRequest,
-    UpsertNoHospitalBatchResponse, UpsertNoHospitalRequest,
+    CreateMissingHospitalRequest, InsurerHospitalAgentSearchRequest, InsurerHospitalMapImportRequest,
+    InsurerHospitalMapImportResponse, InsurerHospitalMapLookup, InsurerHospitalMapRecord,
+    InsurerHospitalResolveRequest, InsurerHospitalResolveResponse, InsurerHospitalSearchCandidate,
+    InsurerHospitalSearchRequest, InsurerHospitalSearchResponse, InsurerHospitalSingleQuerySearchRequest,
+    ManualConfirmRequest,
 };
 use model::{PreferredContext, QueryVariant};
 pub use resolve::resolve_insurer_hospital;
-pub use search_api::{search_insurer_hospitals, search_insurer_hospitals_simple};
+pub(crate) use search_api::search_insurer_hospitals_single_query_without_rewrite;
+pub use search_api::{
+    search_insurer_hospitals, search_insurer_hospitals_for_agent, search_insurer_hospitals_single_query,
+};
 use store::hospital_doc;
-pub use store::{lookup, manual_confirm, upsert_no_hospital, upsert_no_hospital_batch};
+pub use store::{create_missing_hospital, lookup, manual_confirm};
 
 pub const NO_HOSPITAL_CODE: &str = "NO_HOSPITAL";
 pub const NO_HOSPITAL_NAME: &str = "医院不存在";
@@ -222,7 +225,7 @@ pub(crate) fn request_location_match_level(
     LocationMatchLevel::Unknown
 }
 
-fn filtered_candidate(hit_score: f32, doc: SearchDocument, source: &str) -> InsurerHospitalSearchCandidate {
+pub(crate) fn filtered_candidate(hit_score: f32, doc: SearchDocument, source: &str) -> InsurerHospitalSearchCandidate {
     filtered_candidate_with_search_service(None, hit_score, doc, source)
 }
 
@@ -232,10 +235,12 @@ fn filtered_candidate_with_search_service(
     doc: SearchDocument,
     source: &str,
 ) -> InsurerHospitalSearchCandidate {
+    let canonical_code = canonical_code_from_doc(&doc);
     let standard_hospital_name = standard_hospital_name_from_doc(&doc);
     let standard_hospital_id = standard_hospital_id_from_doc(&doc);
     InsurerHospitalSearchCandidate {
-        insurer_hospital_code: insurer_hospital_code_from_doc(&doc),
+        canonical_code: canonical_code.clone(),
+        insurer_hospital_code: canonical_code,
         insurer_hospital_name: doc.canonical_name.clone(),
         standard_hospital_id,
         standard_hospital_name,
@@ -246,25 +251,22 @@ fn filtered_candidate_with_search_service(
     }
 }
 
-fn insurer_hospital_code_from_doc(doc: &SearchDocument) -> String {
-    ids::split_doc_id(&doc.id).map(|(_, code)| code).unwrap_or_default()
+pub(crate) fn canonical_code_from_doc(doc: &SearchDocument) -> String {
+    payload_text(&doc.payload, &["insurer_hospital_code"])
+        .or_else(|| ids::split_doc_id(&doc.id).map(|(_, code)| code))
+        .unwrap_or_default()
+}
+
+pub(crate) fn is_generic_no_hospital_document(doc: &SearchDocument) -> bool {
+    is_generic_no_hospital_doc_id(&doc.id)
 }
 
 fn standard_hospital_name_from_doc(doc: &SearchDocument) -> Option<String> {
-    doc.aliases
-        .iter()
-        .filter(|alias| !alias.starts_with(STANDARD_HOSPITAL_ID_ALIAS_PREFIX))
-        .map(|alias| text_value(alias))
-        .find(|alias| !alias.is_empty() && standard_hospital_id_from_doc(doc).is_some())
-        .or_else(|| payload_text(&doc.payload, &["standard_hospital_name"]))
+    payload_text(&doc.payload, &["standard_hospital_name"])
 }
 
 fn standard_hospital_id_from_doc(doc: &SearchDocument) -> Option<String> {
-    doc.aliases
-        .iter()
-        .find_map(|alias| alias.strip_prefix(STANDARD_HOSPITAL_ID_ALIAS_PREFIX))
-        .map(ToString::to_string)
-        .or_else(|| payload_text(&doc.payload, &["standard_hospital_id"]))
+    payload_text(&doc.payload, &["standard_hospital_id"])
 }
 
 fn candidate_matches_hospital_canonical_identity(
@@ -2153,6 +2155,43 @@ fn name_match_strength(query: &str, candidate_names: &[&str]) -> NameMatchStreng
 pub(crate) fn query_candidate_strength(query: &str, candidate: &InsurerHospitalSearchCandidate) -> NameMatchStrength {
     let candidate_names = candidate_name_values_from_result(candidate);
     name_match_strength(query, &candidate_names)
+}
+
+#[allow(dead_code)]
+pub(crate) fn query_candidate_grouped_token_rerank_score(
+    query: &str,
+    candidate: &InsurerHospitalSearchCandidate,
+) -> NameMatchStrength {
+    name_match_strength(query, &[candidate.insurer_hospital_name.as_str()])
+}
+
+#[allow(dead_code)]
+pub(crate) fn compare_candidates_by_grouped_token_rerank(
+    query: &str,
+    left: &InsurerHospitalSearchCandidate,
+    right: &InsurerHospitalSearchCandidate,
+) -> std::cmp::Ordering {
+    let left_strength = query_candidate_grouped_token_rerank_score(query, left);
+    let right_strength = query_candidate_grouped_token_rerank_score(query, right);
+    let left_name_len = left.insurer_hospital_name.chars().count();
+    let right_name_len = right.insurer_hospital_name.chars().count();
+
+    right_strength
+        .full_match
+        .cmp(&left_strength.full_match)
+        .then_with(|| right_strength.match_count.cmp(&left_strength.match_count))
+        .then_with(|| {
+            right_strength
+                .distinctive_match_count
+                .cmp(&left_strength.distinctive_match_count)
+        })
+        .then_with(|| right_strength.group_edit_score.cmp(&left_strength.group_edit_score))
+        .then_with(|| right_strength.composite_score.cmp(&left_strength.composite_score))
+        .then_with(|| left_strength.exact_rank.cmp(&right_strength.exact_rank))
+        .then_with(|| right_strength.edit_similarity.cmp(&left_strength.edit_similarity))
+        .then_with(|| left_name_len.cmp(&right_name_len))
+        .then_with(|| left.insurer_hospital_code.cmp(&right.insurer_hospital_code))
+        .then_with(|| left.id.cmp(&right.id))
 }
 
 pub fn query_candidate_is_exact_or_admin_light(query: &str, candidate: &InsurerHospitalSearchCandidate) -> bool {

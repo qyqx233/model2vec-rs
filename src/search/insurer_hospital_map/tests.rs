@@ -3,13 +3,14 @@ use std::{collections::HashSet, path::PathBuf, time::Instant};
 use serde_json::json;
 
 use super::{
-    admin_light_form, classify_insurer_candidate_name_match, compare_insurer_result_docs_for_query,
-    distinctive_name_search_tokens, extract_explicit_ordinals, has_explicit_ordinal_conflict,
-    insurer_candidate_location_conflicts_with_hospital, insurer_name_search_variants, insurer_search_query_variants,
-    is_absolutely_safe_hospital_conversion, limit_insurer_bm25_queries, query_candidate_strength,
-    request_location_match_level, resolve_candidate_has_explicit_ordinal_conflict, search_insurer_hospitals_simple,
+    admin_light_form, classify_insurer_candidate_name_match, compare_candidates_by_grouped_token_rerank,
+    compare_insurer_result_docs_for_query, distinctive_name_search_tokens, extract_explicit_ordinals,
+    has_explicit_ordinal_conflict, insurer_candidate_location_conflicts_with_hospital, insurer_name_search_variants,
+    insurer_search_query_variants, is_absolutely_safe_hospital_conversion, limit_insurer_bm25_queries,
+    query_candidate_grouped_token_rerank_score, query_candidate_strength, request_location_match_level,
+    resolve_candidate_has_explicit_ordinal_conflict, search_insurer_hospitals_single_query,
     should_keep_raw_query_result, should_prefer_raw_candidate_over_resolved_hospital, InsurerHospitalSearchCandidate,
-    InsurerHospitalSearchRequest, InsurerHospitalSimpleSearchRequest, LocationMatchLevel, QueryVariantTier,
+    InsurerHospitalSearchRequest, InsurerHospitalSingleQuerySearchRequest, LocationMatchLevel, QueryVariantTier,
     INSURER_CANDIDATE_SOURCE_NAME_SEARCH,
 };
 use crate::search::{
@@ -221,6 +222,7 @@ fn test_query_candidate_strength_prefers_wanshoulu_over_shangdi_for_primary_care
     let query = "北京市海淀区寿路社区卫生服务中心复兴路社区卫生服务站";
     let expected = InsurerHospitalSearchCandidate {
         id: "zj\tW001".to_string(),
+        canonical_code: "W001".to_string(),
         insurer_hospital_code: "W001".to_string(),
         insurer_hospital_name: "北京市海淀区万寿路社区卫生服务中心(北京市海淀区万寿路医院)".to_string(),
         standard_hospital_id: None,
@@ -231,6 +233,7 @@ fn test_query_candidate_strength_prefers_wanshoulu_over_shangdi_for_primary_care
     };
     let wrong = InsurerHospitalSearchCandidate {
         id: "zj\tW002".to_string(),
+        canonical_code: "W002".to_string(),
         insurer_hospital_code: "W002".to_string(),
         insurer_hospital_name: "北京市海淀区上地社区卫生服务中心(北京市海淀区东北旺中心卫生院)".to_string(),
         standard_hospital_id: None,
@@ -251,6 +254,7 @@ fn test_query_candidate_strength_prefers_zunyi_affiliated_candidate_over_generic
     let query = "遵义医科大学第五附属（珠海）医院";
     let expected = InsurerHospitalSearchCandidate {
         id: "zj\tZH001".to_string(),
+        canonical_code: "ZH001".to_string(),
         insurer_hospital_code: "ZH001".to_string(),
         insurer_hospital_name: "遵义医学院第五附属(珠海)医院(遵义医学院第五附属医院)".to_string(),
         standard_hospital_id: None,
@@ -261,6 +265,7 @@ fn test_query_candidate_strength_prefers_zunyi_affiliated_candidate_over_generic
     };
     let wrong = InsurerHospitalSearchCandidate {
         id: "zj\tZH002".to_string(),
+        canonical_code: "ZH002".to_string(),
         insurer_hospital_code: "ZH002".to_string(),
         insurer_hospital_name: "广东省中医院珠海医院".to_string(),
         standard_hospital_id: None,
@@ -277,9 +282,66 @@ fn test_query_candidate_strength_prefers_zunyi_affiliated_candidate_over_generic
 }
 
 #[test]
+fn test_grouped_token_rerank_prefers_suzhou_city_hospital_over_maternity_hospital() {
+    let query = "苏州市立医院";
+    let east = InsurerHospitalSearchCandidate {
+        id: "zj\t0021882".to_string(),
+        canonical_code: "0021882".to_string(),
+        insurer_hospital_code: "0021882".to_string(),
+        insurer_hospital_name: "苏州市立医院(东区)".to_string(),
+        standard_hospital_id: None,
+        standard_hospital_name: None,
+        source: INSURER_CANDIDATE_SOURCE_NAME_SEARCH.to_string(),
+        score: 44.54,
+        payload: json!({}),
+    };
+    let north = InsurerHospitalSearchCandidate {
+        id: "zj\t0021883".to_string(),
+        canonical_code: "0021883".to_string(),
+        insurer_hospital_code: "0021883".to_string(),
+        insurer_hospital_name: "苏州市立医院(北区)".to_string(),
+        standard_hospital_id: None,
+        standard_hospital_name: None,
+        source: INSURER_CANDIDATE_SOURCE_NAME_SEARCH.to_string(),
+        score: 44.54,
+        payload: json!({}),
+    };
+    let maternity = InsurerHospitalSearchCandidate {
+        id: "zj\t0021262".to_string(),
+        canonical_code: "0021262".to_string(),
+        insurer_hospital_code: "0021262".to_string(),
+        insurer_hospital_name: "苏州市妇幼保健院".to_string(),
+        standard_hospital_id: None,
+        standard_hospital_name: None,
+        source: INSURER_CANDIDATE_SOURCE_NAME_SEARCH.to_string(),
+        score: 56.43,
+        payload: json!({}),
+    };
+
+    let east_strength = query_candidate_grouped_token_rerank_score(query, &east);
+    let north_strength = query_candidate_grouped_token_rerank_score(query, &north);
+    let maternity_strength = query_candidate_grouped_token_rerank_score(query, &maternity);
+
+    assert!(east_strength.group_edit_score > maternity_strength.group_edit_score);
+    assert!(east_strength.composite_score > maternity_strength.composite_score);
+    assert!(north_strength.group_edit_score > maternity_strength.group_edit_score);
+    assert!(north_strength.composite_score > maternity_strength.composite_score);
+
+    assert_eq!(
+        compare_candidates_by_grouped_token_rerank(query, &east, &maternity),
+        std::cmp::Ordering::Less
+    );
+    assert_eq!(
+        compare_candidates_by_grouped_token_rerank(query, &north, &maternity),
+        std::cmp::Ordering::Less
+    );
+}
+
+#[test]
 fn test_should_keep_raw_query_result_rejects_weak_single_generic_candidate() {
     let candidate = InsurerHospitalSearchCandidate {
         id: "zj\tR001".to_string(),
+        canonical_code: "R001".to_string(),
         insurer_hospital_code: "R001".to_string(),
         insurer_hospital_name: "广州市中医医院".to_string(),
         standard_hospital_id: None,
@@ -329,6 +391,7 @@ fn test_has_explicit_ordinal_conflict_only_when_both_sides_are_explicit_and_diff
 fn test_resolve_candidate_explicit_ordinal_conflict_checks_standard_name_too() {
     let candidate = InsurerHospitalSearchCandidate {
         id: "zj\tG001".to_string(),
+        canonical_code: "G001".to_string(),
         insurer_hospital_code: "G001".to_string(),
         insurer_hospital_name: "广州市第八人民医院(嘉禾院区)".to_string(),
         standard_hospital_id: Some("h1".to_string()),
@@ -339,6 +402,7 @@ fn test_resolve_candidate_explicit_ordinal_conflict_checks_standard_name_too() {
     };
     let wrong_candidate = InsurerHospitalSearchCandidate {
         id: "zj\tG002".to_string(),
+        canonical_code: "G002".to_string(),
         insurer_hospital_code: "G002".to_string(),
         insurer_hospital_name: "广州医科大学附属第二医院".to_string(),
         standard_hospital_id: None,
@@ -424,6 +488,7 @@ fn debug_fuyou_baojianyuan_keyword_mismatch_ranking() {
     for doc in &docs {
         let candidate = InsurerHospitalSearchCandidate {
             id: doc.id.clone(),
+            canonical_code: doc.id.split('\t').nth(1).unwrap_or_default().to_string(),
             insurer_hospital_code: super::payload_text(&doc.payload, &["insurer_hospital_code"]).unwrap_or_default(),
             insurer_hospital_name: super::payload_text(&doc.payload, &["insurer_hospital_name"])
                 .unwrap_or_else(|| doc.canonical_name.clone()),
@@ -458,9 +523,9 @@ fn debug_fuyou_baojianyuan_keyword_mismatch_ranking() {
         );
     }
 
-    let simple_without_context = search_insurer_hospitals_simple(
+    let simple_without_context = search_insurer_hospitals_single_query(
         &service,
-        InsurerHospitalSimpleSearchRequest {
+        InsurerHospitalSingleQuerySearchRequest {
             insurer_id: "zj".to_string(),
             name: query.to_string(),
             province: None,
@@ -481,9 +546,9 @@ fn debug_fuyou_baojianyuan_keyword_mismatch_ranking() {
             .collect::<Vec<_>>()
     );
 
-    let simple_with_context = search_insurer_hospitals_simple(
+    let simple_with_context = search_insurer_hospitals_single_query(
         &service,
-        InsurerHospitalSimpleSearchRequest {
+        InsurerHospitalSingleQuerySearchRequest {
             insurer_id: "zj".to_string(),
             name: query.to_string(),
             province: Some("河北省".to_string()),
@@ -733,6 +798,7 @@ fn debug_cangzhou_fuyou_insurer_bm25_rank_with_local_data() {
 fn test_should_prefer_raw_candidate_over_resolved_hospital_for_alias_location_conflict() {
     let raw_candidate = InsurerHospitalSearchCandidate {
         id: "zj\t0017082".to_string(),
+        canonical_code: "0017082".to_string(),
         insurer_hospital_code: "0017082".to_string(),
         insurer_hospital_name: "广州市番禺区第二人民医院".to_string(),
         standard_hospital_id: None,
@@ -772,6 +838,7 @@ fn test_should_prefer_raw_candidate_over_resolved_hospital_for_alias_location_co
 fn test_should_not_prefer_raw_candidate_when_location_matches_legacy_alias() {
     let raw_candidate = InsurerHospitalSearchCandidate {
         id: "zj\tP001".to_string(),
+        canonical_code: "P001".to_string(),
         insurer_hospital_code: "P001".to_string(),
         insurer_hospital_name: "北京市通州区潞河医院".to_string(),
         standard_hospital_id: None,
@@ -811,6 +878,7 @@ fn test_should_not_prefer_raw_candidate_when_location_matches_legacy_alias() {
 fn test_candidate_matches_hospital_identity_allows_same_city_with_structural_match() {
     let candidate = InsurerHospitalSearchCandidate {
         id: "zj\tT001".to_string(),
+        canonical_code: "T001".to_string(),
         insurer_hospital_code: "T001".to_string(),
         insurer_hospital_name: "广州市天河区冼村社区卫生服务中心".to_string(),
         standard_hospital_id: None,
@@ -842,6 +910,7 @@ fn test_candidate_matches_hospital_identity_allows_same_city_with_structural_mat
 fn test_candidate_matches_hospital_identity_rejects_same_city_branch_conflict() {
     let candidate = InsurerHospitalSearchCandidate {
         id: "zj\tB001".to_string(),
+        canonical_code: "B001".to_string(),
         insurer_hospital_code: "B001".to_string(),
         insurer_hospital_name: "广州市第八人民医院(嘉禾院区)".to_string(),
         standard_hospital_id: None,

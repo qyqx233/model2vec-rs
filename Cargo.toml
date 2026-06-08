@@ -1,3 +1,7 @@
+[workspace]
+members = [".", "crates/medical-search-sqlite", "crates/medical-search-logic"]
+resolver = "2"
+
 [package]
 name = "model2vec-rs"
 version = "0.2.0"
@@ -27,7 +31,7 @@ fancy-regex  = ["tokenizers/fancy-regex",
 wasm         = ["local-only",
                 "tokenizers/unstable_wasm"]
 webapi       = ["dep:axum", "dep:tokio"]
-search       = ["dep:tantivy", "dep:csv", "dep:jieba-rs", "webapi"]
+search       = ["dep:tantivy", "dep:csv", "dep:jieba-rs", "dep:medical-search-sqlite", "dep:medical-search-logic", "webapi"]
 
 [dependencies]
 tokenizers = { version = "0.21", default-features = false }
@@ -45,6 +49,9 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros"], optional = tr
 tantivy = { version = "0.25", optional = true }
 csv = { version = "1.3", optional = true }
 jieba-rs = { version = "0.8", optional = true }
+md5 = "0.8"
+medical-search-sqlite = { path = "crates/medical-search-sqlite", optional = true }
+medical-search-logic = { path = "crates/medical-search-logic", optional = true }
 
 [dev-dependencies]
 approx = "0.5"

@@ -24,10 +24,9 @@ use crate::{
         document_import::{InputFormat, SearchDocument},
         domain::SearchDomain,
         insurer_hospital_map::{
-            import_from_file, manual_confirm, upsert_no_hospital, upsert_no_hospital_batch,
+            create_missing_hospital, import_from_file, manual_confirm, CreateMissingHospitalRequest,
             InsurerHospitalMapImportRequest, InsurerHospitalMapImportResponse, InsurerHospitalMapLookup,
-            ManualConfirmRequest, UpsertNoHospitalBatchRequest, UpsertNoHospitalBatchResponse, UpsertNoHospitalRequest,
-            NO_HOSPITAL_CODE,
+            ManualConfirmRequest, NO_HOSPITAL_CODE,
         },
     },
 };
@@ -124,12 +123,8 @@ pub(crate) fn admin_routes() -> Router<Arc<SearchAppState>> {
             post(insurer_hospital_map_import_handler),
         )
         .route(
-            "/admin/insurer-hospital-map/no-hospital",
-            post(insurer_hospital_no_hospital_handler),
-        )
-        .route(
-            "/admin/insurer-hospital-map/no-hospital/batch",
-            post(insurer_hospital_no_hospital_batch_handler),
+            "/admin/insurer-hospital-map/missing-hospital",
+            post(insurer_hospital_missing_hospital_handler),
         )
 }
 
@@ -336,46 +331,31 @@ async fn insurer_hospital_map_import_handler(
 }
 
 #[cfg(feature = "search")]
-async fn insurer_hospital_no_hospital_handler(
+async fn insurer_hospital_missing_hospital_handler(
     State(state): State<Arc<SearchAppState>>,
-    Json(body): Json<UpsertNoHospitalRequest>,
+    Json(body): Json<CreateMissingHospitalRequest>,
 ) -> Result<Json<InsurerHospitalMapLookup>, (StatusCode, Json<ErrorResponse>)> {
     if body.insurer_id.trim().is_empty() {
         return Err(json_error(StatusCode::BAD_REQUEST, "insurer_id is empty"));
     }
-
-    let settings = state.service.settings().clone();
-    let service = Arc::clone(&state.service);
-    let result = tokio::task::spawn_blocking(move || upsert_no_hospital(&settings, &service, body))
-        .await
-        .map_err(|e| json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("upsert task panicked: {e}")))?
-        .map_err(|e| json_error(StatusCode::BAD_REQUEST, e.to_string()))?;
-
-    Ok(Json(result))
-}
-
-#[cfg(feature = "search")]
-async fn insurer_hospital_no_hospital_batch_handler(
-    State(state): State<Arc<SearchAppState>>,
-    Json(body): Json<UpsertNoHospitalBatchRequest>,
-) -> Result<Json<UpsertNoHospitalBatchResponse>, (StatusCode, Json<ErrorResponse>)> {
-    if body.insurer_ids.is_empty() {
-        return Err(json_error(StatusCode::BAD_REQUEST, "insurer_ids is empty"));
+    if body.insurer_hospital_code.trim().is_empty() {
+        return Err(json_error(StatusCode::BAD_REQUEST, "insurer_hospital_code is empty"));
     }
-    if body.insurer_ids.iter().any(|insurer_id| insurer_id.trim().is_empty()) {
-        return Err(json_error(StatusCode::BAD_REQUEST, "insurer_id is empty"));
+    if body.insurer_hospital_code.trim() != NO_HOSPITAL_CODE {
+        return Err(json_error(
+            StatusCode::BAD_REQUEST,
+            format!("insurer_hospital_code must be {NO_HOSPITAL_CODE}"),
+        ));
+    }
+    if body.insurer_hospital_name.trim().is_empty() {
+        return Err(json_error(StatusCode::BAD_REQUEST, "insurer_hospital_name is empty"));
     }
 
     let settings = state.service.settings().clone();
     let service = Arc::clone(&state.service);
-    let result = tokio::task::spawn_blocking(move || upsert_no_hospital_batch(&settings, &service, body))
+    let result = tokio::task::spawn_blocking(move || create_missing_hospital(&settings, &service, body))
         .await
-        .map_err(|e| {
-            json_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("batch upsert task panicked: {e}"),
-            )
-        })?
+        .map_err(|e| json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("create task panicked: {e}")))?
         .map_err(|e| json_error(StatusCode::BAD_REQUEST, e.to_string()))?;
 
     Ok(Json(result))

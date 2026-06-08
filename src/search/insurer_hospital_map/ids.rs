@@ -49,13 +49,35 @@ pub(crate) fn map_doc_id(insurer_id: &str, code: &str) -> String {
     format!("{insurer_id}\t{code}")
 }
 
+pub(crate) fn map_missing_hospital_doc_id(
+    insurer_id: &str,
+    insurer_hospital_name: &str,
+    province: &str,
+    city: &str,
+    district: &str,
+) -> String {
+    format!(
+        "{insurer_id}\t{}",
+        missing_hospital_location_md5(insurer_hospital_name, province, city, district)
+    )
+}
+
 pub(crate) fn is_no_hospital_code(code: &str) -> bool {
     code.trim() == NO_HOSPITAL_CODE
 }
 
 pub(crate) fn split_doc_id(id: &str) -> Option<(String, String)> {
-    let (insurer_id, code) = id.split_once('\t')?;
+    let mut parts = id.splitn(3, '\t');
+    let insurer_id = parts.next()?;
+    let code = parts.next()?;
     Some((insurer_id.to_string(), code.to_string()))
+}
+
+pub(crate) fn is_generic_no_hospital_doc_id(id: &str) -> bool {
+    matches!(
+        split_doc_id(id),
+        Some((_, code)) if code == NO_HOSPITAL_CODE && id.matches('\t').count() == 1
+    )
 }
 
 pub(crate) fn normalize_text(value: &str) -> String {
@@ -82,4 +104,22 @@ pub(crate) fn payload_text(payload: &Value, keys: &[&str]) -> Option<String> {
             _ => None,
         })
     })
+}
+
+pub(crate) fn missing_hospital_location_md5(
+    insurer_hospital_name: &str,
+    province: &str,
+    city: &str,
+    district: &str,
+) -> String {
+    let mut values = Vec::with_capacity(4);
+    for value in [insurer_hospital_name, province, city, district] {
+        let value = text_value(value);
+        if !value.is_empty() {
+            values.push(value);
+        }
+    }
+
+    let digest = md5::compute(values.join("|").as_bytes());
+    format!("{digest:x}")
 }

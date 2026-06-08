@@ -17,11 +17,11 @@ use crate::search::{
 };
 
 use super::{
-    ids::{map_doc_id, now_iso, payload_text, split_doc_id, text_value},
+    ids::{map_doc_id, map_missing_hospital_doc_id, now_iso, payload_text, split_doc_id, text_value},
     model::{
         InsurerHospitalMapImportRequest, InsurerHospitalMapImportResponse, InsurerHospitalMapRecord, SourceRecord,
     },
-    NO_HOSPITAL_CODE, NO_HOSPITAL_NAME,
+    NO_HOSPITAL_CODE,
 };
 
 enum SourceRows {
@@ -123,7 +123,8 @@ pub(crate) fn build_source_record(
 
 pub(crate) fn source_from_document(doc: &SearchDocument) -> anyhow::Result<SourceRecord> {
     let insurer_id = payload_text(&doc.payload, &["insurer_id"]).or_else(|| split_doc_id(&doc.id).map(|(id, _)| id));
-    let insurer_hospital_code = split_doc_id(&doc.id).map(|(_, code)| code);
+    let insurer_hospital_code =
+        payload_text(&doc.payload, &["insurer_hospital_code"]).or_else(|| split_doc_id(&doc.id).map(|(_, code)| code));
     let insurer_hospital_name = doc.canonical_name.clone();
 
     Ok(SourceRecord {
@@ -156,6 +157,7 @@ pub(crate) fn build_payload(source: &SourceRecord, hospital_doc: Option<&SearchD
     let _ = hospital_doc;
     json!({
         "insurer_id": source.insurer_id,
+        "insurer_hospital_code": source.insurer_hospital_code,
         "pv": source.province,
         "ct": source.city,
         "dt": source.district,
@@ -178,31 +180,13 @@ fn build_aliases(hospital_doc: Option<&SearchDocument>) -> Vec<String> {
     }
 }
 
-pub(crate) fn no_hospital_source_record(insurer_id: &str) -> SourceRecord {
-    SourceRecord {
-        insurer_id: insurer_id.to_string(),
-        insurer_hospital_code: NO_HOSPITAL_CODE.to_string(),
-        insurer_hospital_name: NO_HOSPITAL_NAME.to_string(),
-        province: String::new(),
-        city: String::new(),
-        district: String::new(),
-        level: String::new(),
-        ownership: String::new(),
-    }
-}
-
-pub(crate) fn build_no_hospital_document(insurer_id: &str, updated_at: &str) -> SearchDocument {
-    let source = no_hospital_source_record(insurer_id);
-    build_document(&source, None, updated_at)
-}
-
 pub(crate) fn build_document(
     source: &SourceRecord,
     hospital_doc: Option<&SearchDocument>,
     updated_at: &str,
 ) -> SearchDocument {
     SearchDocument {
-        id: map_doc_id(&source.insurer_id, &source.insurer_hospital_code),
+        id: source_doc_id(source),
         domain: SearchDomain::InsurerHospital,
         canonical_name: source.insurer_hospital_name.clone(),
         aliases: build_aliases(hospital_doc),
@@ -219,6 +203,7 @@ pub(crate) fn build_document_with_existing_mapping(
 
     let payload = json!({
         "insurer_id": source.insurer_id,
+        "insurer_hospital_code": source.insurer_hospital_code,
         "pv": source.province,
         "ct": source.city,
         "dt": source.district,
@@ -228,7 +213,7 @@ pub(crate) fn build_document_with_existing_mapping(
     });
 
     SearchDocument {
-        id: map_doc_id(&source.insurer_id, &source.insurer_hospital_code),
+        id: source_doc_id(source),
         domain: SearchDomain::InsurerHospital,
         canonical_name: source.insurer_hospital_name.clone(),
         aliases,
@@ -273,7 +258,7 @@ pub fn import_from_file(
     while let Some(row) = stream.next_row()? {
         rows_read += 1;
         let source = build_source_record(row, &req)?;
-        let doc_id = map_doc_id(&source.insurer_id, &source.insurer_hospital_code);
+        let doc_id = source_doc_id(&source);
         let existing_doc = docs_by_id.get(&doc_id).cloned();
 
         let doc = if req.preserve_manual
@@ -299,4 +284,18 @@ pub fn import_from_file(
         unresolved,
         preserved_manual,
     })
+}
+
+fn source_doc_id(source: &SourceRecord) -> String {
+    if source.insurer_hospital_code == NO_HOSPITAL_CODE {
+        map_missing_hospital_doc_id(
+            &source.insurer_id,
+            &source.insurer_hospital_name,
+            &source.province,
+            &source.city,
+            &source.district,
+        )
+    } else {
+        map_doc_id(&source.insurer_id, &source.insurer_hospital_code)
+    }
 }

@@ -24,6 +24,7 @@ use crate::search::{
     domain::SearchDomain,
     query_normalize::{normalize_document, normalize_query, query_variants},
     settings::{replace_dir_atomically, SearchSettings},
+    sqlite_backend,
 };
 
 #[derive(Debug, Clone)]
@@ -390,6 +391,9 @@ impl SearchService {
         indexes.clear();
 
         for domain in SearchDomain::all() {
+            if uses_sqlite_backend(&self.settings, domain) {
+                continue;
+            }
             let index_dir = self.settings.current_index_dir(domain);
             if index_dir.join("meta.json").exists() {
                 let index = Bm25Index::open_in_dir(domain, &index_dir)?;
@@ -403,11 +407,22 @@ impl SearchService {
     pub fn loaded_domains(&self) -> Vec<SearchDomain> {
         let indexes = self.indexes.read().expect("search index lock poisoned");
         let mut domains: Vec<SearchDomain> = indexes.keys().copied().collect();
+        for domain in SearchDomain::all() {
+            if uses_sqlite_backend(&self.settings, domain) && !domains.contains(&domain) {
+                let present = sqlite_backend::present_on_disk(&self.settings, domain);
+                if present {
+                    domains.push(domain);
+                }
+            }
+        }
         domains.sort_by_key(|domain| domain.as_str());
         domains
     }
 
     pub fn is_loaded(&self, domain: SearchDomain) -> bool {
+        if uses_sqlite_backend(&self.settings, domain) {
+            return sqlite_backend::present_on_disk(&self.settings, domain);
+        }
         let indexes = self.indexes.read().expect("search index lock poisoned");
         indexes.contains_key(&domain)
     }
@@ -421,6 +436,9 @@ impl SearchService {
         SearchDomain::all()
             .into_iter()
             .map(|domain| {
+                if uses_sqlite_backend(&self.settings, domain) {
+                    return sqlite_backend::index_info(&self.settings, domain);
+                }
                 let index_dir = self.settings.current_index_dir(domain);
                 IndexInfo {
                     domain: domain.as_str().to_string(),
@@ -433,6 +451,9 @@ impl SearchService {
     }
 
     pub fn search(&self, domain: SearchDomain, query: SearchQuery) -> anyhow::Result<SearchResult> {
+        if uses_sqlite_backend(&self.settings, domain) {
+            return sqlite_backend::search(&self.settings, domain, query);
+        }
         let index = {
             let indexes = self.indexes.read().expect("search index lock poisoned");
             indexes
@@ -449,6 +470,9 @@ impl SearchService {
     }
 
     pub fn get_document(&self, domain: SearchDomain, id: &str) -> anyhow::Result<Option<SearchDocument>> {
+        if uses_sqlite_backend(&self.settings, domain) {
+            return sqlite_backend::get_document(&self.settings, domain, id);
+        }
         let index = {
             let indexes = self.indexes.read().expect("search index lock poisoned");
             indexes
@@ -461,6 +485,9 @@ impl SearchService {
     }
 
     pub fn all_documents(&self, domain: SearchDomain) -> anyhow::Result<Vec<SearchDocument>> {
+        if uses_sqlite_backend(&self.settings, domain) {
+            return sqlite_backend::all_documents(&self.settings, domain);
+        }
         let index = {
             let indexes = self.indexes.read().expect("search index lock poisoned");
             indexes
@@ -473,6 +500,9 @@ impl SearchService {
     }
 
     pub fn update_document(&self, doc: SearchDocument) -> anyhow::Result<Option<SearchDocument>> {
+        if uses_sqlite_backend(&self.settings, doc.domain) {
+            return sqlite_backend::update_document(&self.settings, doc);
+        }
         let index = {
             let indexes = self.indexes.read().expect("search index lock poisoned");
             indexes
@@ -490,10 +520,30 @@ impl SearchService {
         index.get_document(&doc.id)
     }
 
+    pub fn upsert_document(&self, doc: SearchDocument) -> anyhow::Result<SearchDocument> {
+        if uses_sqlite_backend(&self.settings, doc.domain) {
+            return sqlite_backend::upsert_document(&self.settings, doc);
+        }
+        self.settings.ensure_dirs()?;
+        let domain = doc.domain;
+        let doc_id = doc.id.clone();
+        let index = self.index_for_write(domain)?;
+        index.replace_document(&doc_id, doc)?;
+        index.get_document(&doc_id)?.ok_or_else(|| {
+            anyhow!(
+                "document {doc_id} is missing from index for domain {} after upsert",
+                domain.as_str()
+            )
+        })
+    }
+
     pub fn update_documents(&self, docs: Vec<SearchDocument>) -> anyhow::Result<Option<Vec<SearchDocument>>> {
         let Some(first) = docs.first() else {
             return Ok(Some(Vec::new()));
         };
+        if uses_sqlite_backend(&self.settings, first.domain) {
+            return sqlite_backend::update_documents(&self.settings, docs);
+        }
         let domain = first.domain;
         if docs.iter().any(|doc| doc.domain != domain) {
             bail!("all documents in a batch update must belong to the same domain");
@@ -530,6 +580,10 @@ impl SearchService {
     }
 
     pub fn search_for_agent(&self, domain: SearchDomain, query: SearchQuery) -> anyhow::Result<AgentSearchResult> {
+        if uses_sqlite_backend(&self.settings, domain) {
+            return sqlite_backend::search_for_agent(&self.settings, domain, query);
+        }
+
         let result = self.search(domain, query)?;
         let mut hits = Vec::with_capacity(result.hits.len());
         for hit in result.hits {
@@ -560,6 +614,9 @@ impl SearchService {
         input_path: &Path,
         format: Option<InputFormat>,
     ) -> anyhow::Result<RebuildResult> {
+        if uses_sqlite_backend(&self.settings, domain) {
+            return sqlite_backend::rebuild_from_file(&self.settings, domain, input_path, format);
+        }
         self.settings.ensure_dirs()?;
         let staging_dir = self.settings.next_staging_dir(domain);
         if staging_dir.exists() {
@@ -603,6 +660,9 @@ impl SearchService {
         domain: SearchDomain,
         docs: Vec<SearchDocument>,
     ) -> anyhow::Result<RebuildResult> {
+        if uses_sqlite_backend(&self.settings, domain) {
+            return sqlite_backend::rebuild_from_documents(&self.settings, domain, docs);
+        }
         self.settings.ensure_dirs()?;
         let staging_dir = self.settings.next_staging_dir(domain);
         if staging_dir.exists() {
@@ -652,6 +712,33 @@ impl SearchService {
         indexes.insert(domain, Arc::new(new_index));
         Ok(())
     }
+
+    fn index_for_write(&self, domain: SearchDomain) -> anyhow::Result<Arc<Bm25Index>> {
+        if let Some(index) = {
+            let indexes = self.indexes.read().expect("search index lock poisoned");
+            indexes.get(&domain).cloned()
+        } {
+            return Ok(index);
+        }
+
+        let index_dir = self.settings.current_index_dir(domain);
+        let index = if index_dir.join("meta.json").exists() {
+            Bm25Index::open_in_dir(domain, &index_dir)?
+        } else {
+            Bm25Index::create_in_dir(domain, &index_dir)?
+        };
+        self.swap_index(domain, index)?;
+
+        let indexes = self.indexes.read().expect("search index lock poisoned");
+        indexes
+            .get(&domain)
+            .cloned()
+            .ok_or_else(|| anyhow!("index is not loaded for domain {}", domain.as_str()))
+    }
+}
+
+fn uses_sqlite_backend(settings: &SearchSettings, domain: SearchDomain) -> bool {
+    matches!(domain, SearchDomain::Hospital | SearchDomain::InsurerHospital) && settings.use_sqlite_backend(domain)
 }
 
 fn get_text(doc: &TantivyDocument, field: Field, field_name: &str) -> anyhow::Result<String> {

@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use anyhow::{anyhow, bail};
 
@@ -8,11 +8,8 @@ use crate::search::{
 
 use super::{
     ids::{is_no_hospital_code, map_doc_id, now_iso, text_value},
-    import::{build_document, build_no_hospital_document, record_from_document, source_from_document},
-    model::{
-        InsurerHospitalMapLookup, ManualConfirmRequest, UpsertNoHospitalBatchRequest, UpsertNoHospitalBatchResponse,
-        UpsertNoHospitalRequest,
-    },
+    import::{build_document, record_from_document, source_from_document},
+    model::{CreateMissingHospitalRequest, InsurerHospitalMapLookup, ManualConfirmRequest},
     NO_HOSPITAL_CODE,
 };
 
@@ -53,82 +50,51 @@ pub fn lookup(
     }))
 }
 
-fn normalized_no_hospital_ids<I>(insurer_ids: I) -> anyhow::Result<Vec<String>>
-where
-    I: IntoIterator,
-    I::Item: AsRef<str>,
-{
-    let mut seen = HashSet::new();
-    let mut normalized = Vec::new();
-    for insurer_id in insurer_ids {
-        let insurer_id = text_value(insurer_id);
-        if insurer_id.is_empty() {
-            bail!("insurer_id is empty");
-        }
-        if seen.insert(insurer_id.clone()) {
-            normalized.push(insurer_id);
-        }
-    }
-    if normalized.is_empty() {
-        bail!("insurer_ids is empty");
-    }
-    Ok(normalized)
-}
-
-fn upsert_no_hospital_documents(
-    search_service: &SearchService,
-    insurer_ids: Vec<String>,
-) -> anyhow::Result<Vec<SearchDocument>> {
-    let mut docs_by_id = existing_records(search_service)?;
-    let updated_at = now_iso();
-    let mut doc_ids = Vec::with_capacity(insurer_ids.len());
-
-    for insurer_id in insurer_ids {
-        let doc_id = map_doc_id(&insurer_id, NO_HOSPITAL_CODE);
-        let doc = build_no_hospital_document(&insurer_id, &updated_at);
-        docs_by_id.insert(doc_id.clone(), doc);
-        doc_ids.push(doc_id);
-    }
-
-    let docs: Vec<SearchDocument> = docs_by_id.into_values().collect();
-    search_service.rebuild_from_documents(SearchDomain::InsurerHospital, docs)?;
-
-    let mut updated = Vec::with_capacity(doc_ids.len());
-    for doc_id in doc_ids {
-        let doc = search_service
-            .get_document(SearchDomain::InsurerHospital, &doc_id)?
-            .ok_or_else(|| anyhow!("insurer hospital map not found for {doc_id} after rebuild"))?;
-        updated.push(doc);
-    }
-
-    Ok(updated)
-}
-
-pub fn upsert_no_hospital(
+pub fn create_missing_hospital(
     _settings: &SearchSettings,
     search_service: &SearchService,
-    req: UpsertNoHospitalRequest,
+    req: CreateMissingHospitalRequest,
 ) -> anyhow::Result<InsurerHospitalMapLookup> {
-    let insurer_ids = normalized_no_hospital_ids([req.insurer_id])?;
-    let mut updated = upsert_no_hospital_documents(search_service, insurer_ids)?;
-    let doc = updated
-        .pop()
-        .ok_or_else(|| anyhow!("missing rebuilt {NO_HOSPITAL_CODE} document"))?;
-    Ok(InsurerHospitalMapLookup {
-        map: record_from_document(&doc)?,
-    })
-}
+    let insurer_id = text_value(&req.insurer_id);
+    if insurer_id.is_empty() {
+        bail!("insurer_id is empty");
+    }
 
-pub fn upsert_no_hospital_batch(
-    _settings: &SearchSettings,
-    search_service: &SearchService,
-    req: UpsertNoHospitalBatchRequest,
-) -> anyhow::Result<UpsertNoHospitalBatchResponse> {
-    let insurer_ids = normalized_no_hospital_ids(req.insurer_ids)?;
-    let updated = upsert_no_hospital_documents(search_service, insurer_ids.clone())?;
-    Ok(UpsertNoHospitalBatchResponse {
-        updated: updated.len(),
-        insurer_ids,
+    let insurer_hospital_code = text_value(&req.insurer_hospital_code);
+    if insurer_hospital_code.is_empty() {
+        bail!("insurer_hospital_code is empty");
+    }
+    if insurer_hospital_code != NO_HOSPITAL_CODE {
+        bail!("insurer_hospital_code must be {NO_HOSPITAL_CODE}");
+    }
+
+    let insurer_hospital_name = text_value(&req.insurer_hospital_name);
+    if insurer_hospital_name.is_empty() {
+        bail!("insurer_hospital_name is empty");
+    }
+
+    let standard_doc = match req.standard_hospital_id.as_deref().map(text_value) {
+        Some(standard_hospital_id) if !standard_hospital_id.is_empty() => {
+            Some(hospital_doc(search_service, &standard_hospital_id)?)
+        }
+        _ => None,
+    };
+
+    let source = super::model::SourceRecord {
+        insurer_id,
+        insurer_hospital_code,
+        insurer_hospital_name,
+        province: req.province.as_deref().map(text_value).unwrap_or_default(),
+        city: req.city.as_deref().map(text_value).unwrap_or_default(),
+        district: req.district.as_deref().map(text_value).unwrap_or_default(),
+        level: req.lv.as_deref().map(text_value).unwrap_or_default(),
+        ownership: req.ow.as_deref().map(text_value).unwrap_or_default(),
+    };
+    let doc = build_document(&source, standard_doc.as_ref(), &now_iso());
+    let created = search_service.upsert_document(doc)?;
+
+    Ok(InsurerHospitalMapLookup {
+        map: record_from_document(&created)?,
     })
 }
 
