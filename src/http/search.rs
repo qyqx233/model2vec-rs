@@ -2156,4 +2156,20 @@ mod tests {
             },
         );
     }
+
+    #[test]
+    #[ignore = "debug with current local runtime data"]
+    fn debug_huilongguan_relaxed_with_current_runtime_data() {
+        debug_relaxed_trace_with_current_runtime_data(
+            "huilongguan",
+            InsurerHospitalResolveRequest {
+                insurer_id: "zj".to_string(),
+                name: "北京市昌平区回龙观社区卫生服务中心".to_string(),
+                province: None,
+                city: None,
+                district: None,
+                limit: Some(5),
+            },
+        );
+    }
 }

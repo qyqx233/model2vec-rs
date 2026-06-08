@@ -1054,10 +1054,12 @@ fn candidate_name_values(doc: &SearchDocument) -> Vec<String> {
     values
 }
 
+#[cfg(test)]
 fn insurer_result_display_name(doc: &SearchDocument) -> String {
     doc.canonical_name.clone()
 }
 
+#[cfg(test)]
 fn compare_insurer_result_docs_for_query(
     query: &str,
     left: &SearchDocument,

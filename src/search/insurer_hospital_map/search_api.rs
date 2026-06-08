@@ -28,7 +28,7 @@ use super::{
     ResolveGroupOutcome, ResolveQueryGroup, INSURER_CANDIDATE_SOURCE_NAME_SEARCH, MAX_INSURER_BM25_QUERIES_PER_REQUEST,
     SIMPLE_SEARCH_LIMIT,
 };
-use super::{compare_insurer_result_docs_for_query, distinctive_name_search_tokens};
+use super::distinctive_name_search_tokens;
 use super::{
     InsurerHospitalAgentSearchRequest, InsurerHospitalResolveRequest, InsurerHospitalSearchCandidate,
     InsurerHospitalSearchRequest,
@@ -50,6 +50,11 @@ struct RankedInsurerSearchDoc {
     rule_tier: u8,
     rule_score: i32,
     core_overlap: i32,
+    query_exact_rank: u8,
+    branch_like: bool,
+    parenthesized: bool,
+    normalized_length: usize,
+    display_name: String,
     hit_score: f32,
     doc: SearchDocument,
 }
@@ -64,8 +69,21 @@ struct RankedVariantCandidateDoc {
     total_count: i32,
     rule_score: i32,
     core_overlap: i32,
+    query_exact_rank: u8,
+    branch_like: bool,
+    parenthesized: bool,
+    normalized_length: usize,
+    display_name: String,
     hit_score: f32,
     doc: SearchDocument,
+}
+
+struct InsurerResultSortKey {
+    exact_rank: u8,
+    branch_like: bool,
+    parenthesized: bool,
+    normalized_length: usize,
+    display_name: String,
 }
 
 fn has_distinctive_query_variants(query_variants: &[String]) -> bool {
@@ -103,6 +121,17 @@ fn best_location_bucket_for_variants(ranked: &[RankedVariantCandidateDoc]) -> Op
     ranked.iter().map(|ranked| ranked.location_match_level).max()
 }
 
+fn insurer_result_sort_key(query: &str, doc: &SearchDocument) -> InsurerResultSortKey {
+    let display_name = doc.canonical_name.clone();
+    InsurerResultSortKey {
+        exact_rank: super::name_match_strength(query, &[display_name.as_str()]).exact_rank,
+        branch_like: super::is_branch_like_name(&display_name),
+        parenthesized: display_name.contains('(') || display_name.contains('（'),
+        normalized_length: super::normalize_text(&display_name).chars().count(),
+        display_name,
+    }
+}
+
 pub(crate) fn recall_insurer_hospital_documents(
     search_service: &SearchService,
     req: &InsurerHospitalSearchRequest,
@@ -134,8 +163,7 @@ pub(crate) fn recall_insurer_hospital_documents(
                 limit: recall_limit,
             },
         )?;
-        #[cfg(debug_assertions)]
-        eprintln!(
+        resolve_debug!(
             "[insurer_recall] insurer_id={} variant_index={} query={:?} elapsed={:.3}s raw_hits={}",
             insurer_id,
             variant_index,
@@ -229,9 +257,8 @@ pub(crate) fn search_insurer_hospitals_inner_with_rewrite(
         let raw_only = vec![name.clone()];
         (raw_only.clone(), raw_only)
     };
-    #[cfg(debug_assertions)]
-    eprintln!(
-        "[insurer_search_inner] insurer_id={} allow_query_rewrite={} query={:?} variant_build_elapsed={:.3}s strong_count={} medium_count={} strong={:?} medium={:?}",
+    resolve_debug!(
+        "[insurer_rewrite] insurer_id={} allow_query_rewrite={} query={:?} build_elapsed={:.3}s strong_count={} medium_count={} strong={:?} medium={:?}",
         insurer_id,
         allow_query_rewrite,
         name,
@@ -254,9 +281,8 @@ pub(crate) fn search_insurer_hospitals_inner_with_rewrite(
     #[cfg(debug_assertions)]
     let strong_recall_t0 = std::time::Instant::now();
     let recalled = recall_insurer_hospital_documents(search_service, &req, &strong_query_variants, preferred_context)?;
-    #[cfg(debug_assertions)]
-    eprintln!(
-        "[insurer_search_inner] insurer_id={} query={:?} strong_recall_elapsed={:.3}s recalled_docs={}",
+    resolve_debug!(
+        "[insurer_recall_summary] insurer_id={} phase=strong query={:?} elapsed={:.3}s recalled_docs={}",
         insurer_id,
         name,
         strong_recall_t0.elapsed().as_secs_f64(),
@@ -269,6 +295,7 @@ pub(crate) fn search_insurer_hospitals_inner_with_rewrite(
         .into_values()
         .filter_map(|(hit_score, doc)| {
             let rule_rank = classify_insurer_candidate_name_match(&strong_query_variants, &doc)?;
+            let result_sort_key = insurer_result_sort_key(&name, &doc);
             let preferred_query_rank = preferred_context.and_then(|preferred| {
                 preferred_query_rank(&preferred.primary_queries, &doc)
                     .or_else(|| preferred_query_rank(&preferred.secondary_queries, &doc))
@@ -311,14 +338,18 @@ pub(crate) fn search_insurer_hospitals_inner_with_rewrite(
                 rule_tier: rule_rank.tier,
                 rule_score: rule_rank.rule_score,
                 core_overlap: rule_rank.core_overlap,
+                query_exact_rank: result_sort_key.exact_rank,
+                branch_like: result_sort_key.branch_like,
+                parenthesized: result_sort_key.parenthesized,
+                normalized_length: result_sort_key.normalized_length,
+                display_name: result_sort_key.display_name,
                 hit_score,
                 doc,
             })
         })
         .collect();
-    #[cfg(debug_assertions)]
-    eprintln!(
-        "[insurer_search_inner] insurer_id={} query={:?} strong_rank_elapsed={:.3}s ranked={}",
+    resolve_debug!(
+        "[insurer_rank] insurer_id={} phase=strong query={:?} elapsed={:.3}s ranked={}",
         insurer_id,
         name,
         strong_rank_t0.elapsed().as_secs_f64(),
@@ -329,9 +360,8 @@ pub(crate) fn search_insurer_hospitals_inner_with_rewrite(
         #[cfg(debug_assertions)]
         let medium_recall_t0 = std::time::Instant::now();
         let recalled = recall_insurer_hospital_documents(search_service, &req, &query_variants, preferred_context)?;
-        #[cfg(debug_assertions)]
-        eprintln!(
-            "[insurer_search_inner] insurer_id={} query={:?} medium_recall_elapsed={:.3}s recalled_docs={}",
+        resolve_debug!(
+            "[insurer_recall_summary] insurer_id={} phase=medium query={:?} elapsed={:.3}s recalled_docs={}",
             insurer_id,
             name,
             medium_recall_t0.elapsed().as_secs_f64(),
@@ -343,6 +373,7 @@ pub(crate) fn search_insurer_hospitals_inner_with_rewrite(
             .into_values()
             .filter_map(|(hit_score, doc)| {
                 let rule_rank = classify_insurer_candidate_name_match(&query_variants, &doc)?;
+                let result_sort_key = insurer_result_sort_key(&name, &doc);
                 let preferred_query_rank = preferred_context.and_then(|preferred| {
                     preferred_query_rank(&preferred.primary_queries, &doc)
                         .or_else(|| preferred_query_rank(&preferred.secondary_queries, &doc))
@@ -385,14 +416,18 @@ pub(crate) fn search_insurer_hospitals_inner_with_rewrite(
                     rule_tier: rule_rank.tier,
                     rule_score: rule_rank.rule_score,
                     core_overlap: rule_rank.core_overlap,
+                    query_exact_rank: result_sort_key.exact_rank,
+                    branch_like: result_sort_key.branch_like,
+                    parenthesized: result_sort_key.parenthesized,
+                    normalized_length: result_sort_key.normalized_length,
+                    display_name: result_sort_key.display_name,
                     hit_score,
                     doc,
                 })
             })
             .collect();
-        #[cfg(debug_assertions)]
-        eprintln!(
-            "[insurer_search_inner] insurer_id={} query={:?} medium_rank_elapsed={:.3}s ranked={}",
+        resolve_debug!(
+            "[insurer_rank] insurer_id={} phase=medium query={:?} elapsed={:.3}s ranked={}",
             insurer_id,
             name,
             medium_rank_t0.elapsed().as_secs_f64(),
@@ -417,13 +452,16 @@ pub(crate) fn search_insurer_hospitals_inner_with_rewrite(
             .then_with(|| left.rule_tier.cmp(&right.rule_tier))
             .then_with(|| right.rule_score.cmp(&left.rule_score))
             .then_with(|| right.core_overlap.cmp(&left.core_overlap))
-            .then_with(|| compare_insurer_result_docs_for_query(&name, &left.doc, &right.doc))
+            .then_with(|| left.query_exact_rank.cmp(&right.query_exact_rank))
+            .then_with(|| left.branch_like.cmp(&right.branch_like))
+            .then_with(|| left.parenthesized.cmp(&right.parenthesized))
+            .then_with(|| left.normalized_length.cmp(&right.normalized_length))
+            .then_with(|| left.display_name.cmp(&right.display_name))
             .then_with(|| right.hit_score.total_cmp(&left.hit_score))
             .then_with(|| left.doc.id.cmp(&right.doc.id))
     });
-    #[cfg(debug_assertions)]
-    eprintln!(
-        "[insurer_search_inner] insurer_id={} query={:?} sort_elapsed={:.3}s ranked={}",
+    resolve_debug!(
+        "[insurer_sort] insurer_id={} query={:?} elapsed={:.3}s ranked={}",
         insurer_id,
         name,
         sort_t0.elapsed().as_secs_f64(),
@@ -525,9 +563,8 @@ pub(crate) fn search_insurer_hospitals_inner_with_rewrite(
             )
         })
         .collect();
-    #[cfg(debug_assertions)]
-    eprintln!(
-        "[insurer_search_inner] insurer_id={} query={:?} gate_and_collect_elapsed={:.3}s",
+    resolve_debug!(
+        "[insurer_gate] insurer_id={} query={:?} elapsed={:.3}s",
         insurer_id,
         name,
         gate_t0.elapsed().as_secs_f64()
@@ -570,6 +607,7 @@ pub(crate) fn search_insurer_candidates_for_variants(
         .filter_map(|(hit_score, doc)| {
             let rule_rank = classify_insurer_candidate_name_match(query_variants, &doc)?;
             let strength = super::variant_name_match_strength(query_variants, &doc);
+            let result_sort_key = insurer_result_sort_key(&name, &doc);
             let location_match_level = request_location_match_level(
                 req.province.as_deref(),
                 req.city.as_deref(),
@@ -595,6 +633,11 @@ pub(crate) fn search_insurer_candidates_for_variants(
                 total_count: strength.total_count,
                 rule_score: rule_rank.rule_score,
                 core_overlap: rule_rank.core_overlap,
+                query_exact_rank: result_sort_key.exact_rank,
+                branch_like: result_sort_key.branch_like,
+                parenthesized: result_sort_key.parenthesized,
+                normalized_length: result_sort_key.normalized_length,
+                display_name: result_sort_key.display_name,
                 hit_score,
                 doc,
             })
@@ -613,7 +656,11 @@ pub(crate) fn search_insurer_candidates_for_variants(
             .then_with(|| right.total_count.cmp(&left.total_count))
             .then_with(|| right.rule_score.cmp(&left.rule_score))
             .then_with(|| right.core_overlap.cmp(&left.core_overlap))
-            .then_with(|| compare_insurer_result_docs_for_query(&name, &left.doc, &right.doc))
+            .then_with(|| left.query_exact_rank.cmp(&right.query_exact_rank))
+            .then_with(|| left.branch_like.cmp(&right.branch_like))
+            .then_with(|| left.parenthesized.cmp(&right.parenthesized))
+            .then_with(|| left.normalized_length.cmp(&right.normalized_length))
+            .then_with(|| left.display_name.cmp(&right.display_name))
             .then_with(|| right.hit_score.total_cmp(&left.hit_score))
             .then_with(|| left.doc.id.cmp(&right.doc.id))
     });
