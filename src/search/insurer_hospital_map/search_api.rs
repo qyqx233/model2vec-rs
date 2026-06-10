@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use anyhow::bail;
 
@@ -18,17 +18,16 @@ macro_rules! resolve_debug {
     };
 }
 
+use super::distinctive_name_search_tokens;
 use super::is_generic_no_hospital_document;
 use super::{
-    classify_insurer_candidate_name_match, effective_query_variants, has_location_conflict,
-    has_location_conflict_candidate, insurer_id_matches, insurer_search_query_variants_with_context,
-    insurer_search_query_variants_with_context_tiered, limit_insurer_bm25_queries, preferred_group_overlap,
-    preferred_query_rank, query_candidate_strength, query_group_rank, request_location_match_level,
+    effective_query_variants, has_location_conflict, has_location_conflict_candidate, insurer_id_matches,
+    insurer_search_query_variants_with_context, insurer_search_query_variants_with_context_tiered,
+    limit_insurer_bm25_queries, query_candidate_strength, request_location_match_level,
     resolve_candidate_has_explicit_ordinal_conflict, resolve_query_groups, text_value, QueryVariantTier,
     ResolveGroupOutcome, ResolveQueryGroup, INSURER_CANDIDATE_SOURCE_NAME_SEARCH, MAX_INSURER_BM25_QUERIES_PER_REQUEST,
     SIMPLE_SEARCH_LIMIT,
 };
-use super::distinctive_name_search_tokens;
 use super::{
     InsurerHospitalAgentSearchRequest, InsurerHospitalResolveRequest, InsurerHospitalSearchCandidate,
     InsurerHospitalSearchRequest,
@@ -86,6 +85,31 @@ struct InsurerResultSortKey {
     display_name: String,
 }
 
+struct CandidateSearchFeatures {
+    candidate_names: Vec<String>,
+    normalized_names: Vec<String>,
+    admin_light_names: Vec<String>,
+    distinctive_tokens: HashSet<String>,
+    groups: HashSet<String>,
+}
+
+struct PreparedRankCandidate {
+    hit_score: f32,
+    doc: SearchDocument,
+    features: CandidateSearchFeatures,
+    query_exact_rank: u8,
+    core_overlap: i32,
+    group_full_match: bool,
+    group_match_count: i32,
+    group_total: i32,
+    location_match_level: LocationMatchLevel,
+}
+
+const STRONG_RANK_PREFILTER_TRIGGER: usize = 80;
+const STRONG_RANK_PREFILTER_LIMIT: usize = 40;
+const MEDIUM_RANK_PREFILTER_TRIGGER: usize = 120;
+const MEDIUM_RANK_PREFILTER_LIMIT: usize = 60;
+
 fn has_distinctive_query_variants(query_variants: &[String]) -> bool {
     query_variants
         .iter()
@@ -130,6 +154,264 @@ fn insurer_result_sort_key(query: &str, doc: &SearchDocument) -> InsurerResultSo
         normalized_length: super::normalize_text(&display_name).chars().count(),
         display_name,
     }
+}
+
+fn candidate_search_features(doc: &SearchDocument) -> CandidateSearchFeatures {
+    let candidate_names = super::candidate_name_values(doc);
+    let normalized_names = candidate_names
+        .iter()
+        .map(|name| super::normalize_text(name))
+        .collect::<Vec<_>>();
+    let admin_light_names = candidate_names
+        .iter()
+        .map(|name| super::admin_light_form(name))
+        .collect::<Vec<_>>();
+    let distinctive_tokens = candidate_names
+        .iter()
+        .flat_map(|value| super::distinctive_name_search_tokens(value).into_iter())
+        .collect::<HashSet<_>>();
+    let groups = candidate_names
+        .iter()
+        .flat_map(|value| super::match_group_tokens(value).into_iter())
+        .collect::<HashSet<_>>();
+
+    CandidateSearchFeatures {
+        candidate_names,
+        normalized_names,
+        admin_light_names,
+        distinctive_tokens,
+        groups,
+    }
+}
+
+fn insurer_candidate_core_overlap_from_features(queries: &[String], features: &CandidateSearchFeatures) -> Option<i32> {
+    let mut saw_distinctive_query = false;
+    let mut best_overlap = 0;
+    for query in queries {
+        let query_tokens = super::distinctive_name_search_tokens(query);
+        if query_tokens.is_empty() {
+            continue;
+        }
+        saw_distinctive_query = true;
+        best_overlap = best_overlap.max(query_tokens.intersection(&features.distinctive_tokens).count() as i32);
+    }
+
+    if saw_distinctive_query && best_overlap == 0 {
+        None
+    } else {
+        Some(best_overlap)
+    }
+}
+
+fn query_exact_rank_from_features(queries: &[String], features: &CandidateSearchFeatures) -> u8 {
+    for query in queries {
+        let normalized_query = super::normalize_text(query);
+        if features.normalized_names.iter().any(|name| *name == normalized_query) {
+            return 0;
+        }
+    }
+
+    for query in queries {
+        let query_form = super::admin_light_form(query);
+        if query_form.is_empty() {
+            continue;
+        }
+        if features.admin_light_names.iter().any(|name| *name == query_form) {
+            return 1;
+        }
+    }
+
+    2
+}
+
+fn prepare_rank_candidates(
+    recalled: HashMap<String, (f32, SearchDocument)>,
+    queries: &[String],
+    req: &InsurerHospitalSearchRequest,
+) -> Vec<PreparedRankCandidate> {
+    recalled
+        .into_values()
+        .filter_map(|(hit_score, doc)| {
+            let features = candidate_search_features(&doc);
+            let core_overlap = insurer_candidate_core_overlap_from_features(queries, &features)?;
+            let (group_full_match, group_match_count, group_total) =
+                query_group_rank_from_features(queries, &features).unwrap_or((false, 0, 0));
+            let query_exact_rank = query_exact_rank_from_features(queries, &features);
+            let location_match_level = request_location_match_level(
+                req.province.as_deref(),
+                req.city.as_deref(),
+                req.district.as_deref(),
+                &doc.payload,
+            );
+            Some(PreparedRankCandidate {
+                hit_score,
+                doc,
+                features,
+                query_exact_rank,
+                core_overlap,
+                group_full_match,
+                group_match_count,
+                group_total,
+                location_match_level,
+            })
+        })
+        .collect()
+}
+
+fn maybe_prefilter_rank_candidates(
+    mut prepared: Vec<PreparedRankCandidate>,
+    trigger: usize,
+    limit: usize,
+) -> Vec<PreparedRankCandidate> {
+    if prepared.len() <= trigger {
+        return prepared;
+    }
+
+    prepared.retain(|candidate| {
+        candidate.query_exact_rank <= 1
+            || candidate.group_full_match
+            || candidate.group_match_count > 0
+            || candidate.core_overlap > 0
+    });
+
+    prepared.sort_unstable_by(|left, right| {
+        left.query_exact_rank
+            .cmp(&right.query_exact_rank)
+            .then_with(|| right.group_full_match.cmp(&left.group_full_match))
+            .then_with(|| right.core_overlap.cmp(&left.core_overlap))
+            .then_with(|| right.group_match_count.cmp(&left.group_match_count))
+            .then_with(|| right.location_match_level.cmp(&left.location_match_level))
+            .then_with(|| right.hit_score.total_cmp(&left.hit_score))
+    });
+
+    if prepared.len() > limit {
+        prepared.truncate(limit);
+    }
+    prepared
+}
+
+fn classify_insurer_candidate_name_match_from_features(
+    queries: &[String],
+    features: &CandidateSearchFeatures,
+) -> Option<super::InsurerCandidateNameMatchBucket> {
+    let ranking_queries = super::ranking_name_match_queries(queries);
+    let fuzzy_queries = super::fuzzy_ranking_name_match_queries(queries);
+    let core_overlap = insurer_candidate_core_overlap_from_features(&ranking_queries, features)?;
+
+    for query in &ranking_queries {
+        let normalized_query = super::normalize_text(query);
+        if features.normalized_names.iter().any(|name| *name == normalized_query) {
+            return Some(super::InsurerCandidateNameMatchBucket {
+                tier: 0,
+                rule_score: 100,
+                core_overlap,
+            });
+        }
+    }
+
+    for query in &ranking_queries {
+        let query_form = super::admin_light_form(query);
+        if query_form.is_empty() {
+            continue;
+        }
+        if features.admin_light_names.iter().any(|name| *name == query_form) {
+            return Some(super::InsurerCandidateNameMatchBucket {
+                tier: 1,
+                rule_score: 90,
+                core_overlap,
+            });
+        }
+    }
+
+    let mut best = 0;
+    for query in &fuzzy_queries {
+        for candidate_name in &features.candidate_names {
+            best = best.max(super::match_score(query, candidate_name));
+        }
+    }
+    if best > 0 {
+        return Some(super::InsurerCandidateNameMatchBucket {
+            tier: 2,
+            rule_score: best,
+            core_overlap,
+        });
+    }
+
+    Some(super::InsurerCandidateNameMatchBucket {
+        tier: 3,
+        rule_score: 0,
+        core_overlap,
+    })
+}
+
+fn preferred_query_rank_from_features(
+    extra_queries: &[String],
+    features: &CandidateSearchFeatures,
+) -> Option<(u8, i32, i32)> {
+    if extra_queries.is_empty() {
+        return None;
+    }
+
+    let core_overlap = insurer_candidate_core_overlap_from_features(extra_queries, features)?;
+
+    for query in extra_queries {
+        let normalized_query = super::normalize_text(query);
+        if features.normalized_names.iter().any(|name| *name == normalized_query) {
+            return Some((0, 100, core_overlap));
+        }
+    }
+
+    for query in extra_queries {
+        let query_form = super::admin_light_form(query);
+        if query_form.is_empty() {
+            continue;
+        }
+        if features.admin_light_names.iter().any(|name| *name == query_form) {
+            return Some((1, 90, core_overlap));
+        }
+    }
+
+    None
+}
+
+fn query_group_rank_from_features(queries: &[String], features: &CandidateSearchFeatures) -> Option<(bool, i32, i32)> {
+    let mut saw_query_groups = false;
+    let mut best = (false, 0, 0);
+
+    for query in queries {
+        let groups = super::match_group_tokens(query);
+        if groups.is_empty() {
+            continue;
+        }
+        saw_query_groups = true;
+        let matched = groups
+            .iter()
+            .filter(|group| features.groups.contains(group.as_str()))
+            .count() as i32;
+        let full = matched as usize == groups.len();
+        let total = groups.len() as i32;
+        let current = (full, matched, total);
+        if current > best {
+            best = current;
+        }
+    }
+
+    if saw_query_groups {
+        Some(best)
+    } else {
+        None
+    }
+}
+
+fn preferred_group_overlap_from_features(groups: &[String], features: &CandidateSearchFeatures) -> i32 {
+    if groups.is_empty() {
+        return 0;
+    }
+
+    groups
+        .iter()
+        .filter(|group| features.groups.contains(group.as_str()))
+        .count() as i32
 }
 
 pub(crate) fn recall_insurer_hospital_documents(
@@ -291,39 +573,114 @@ pub(crate) fn search_insurer_hospitals_inner_with_rewrite(
 
     #[cfg(debug_assertions)]
     let strong_rank_t0 = std::time::Instant::now();
-    let mut ranked: Vec<RankedInsurerSearchDoc> = recalled
-        .into_values()
-        .filter_map(|(hit_score, doc)| {
-            let rule_rank = classify_insurer_candidate_name_match(&strong_query_variants, &doc)?;
+    #[cfg(debug_assertions)]
+    let strong_feature_elapsed = 0.0_f64;
+    #[cfg(debug_assertions)]
+    let mut strong_classify_elapsed = 0.0_f64;
+    #[cfg(debug_assertions)]
+    let mut strong_sort_key_elapsed = 0.0_f64;
+    #[cfg(debug_assertions)]
+    let mut strong_preferred_query_elapsed = 0.0_f64;
+    #[cfg(debug_assertions)]
+    let mut strong_group_rank_elapsed = 0.0_f64;
+    #[cfg(debug_assertions)]
+    let mut strong_preferred_overlap_elapsed = 0.0_f64;
+    #[cfg(debug_assertions)]
+    let mut strong_location_elapsed = 0.0_f64;
+    #[cfg(debug_assertions)]
+    let mut strong_gate_elapsed = 0.0_f64;
+    let strong_recalled_count = recalled.len();
+    let prepared = prepare_rank_candidates(recalled, &strong_query_variants, &req);
+    let prepared =
+        maybe_prefilter_rank_candidates(prepared, STRONG_RANK_PREFILTER_TRIGGER, STRONG_RANK_PREFILTER_LIMIT);
+    resolve_debug!(
+        "[insurer_prefilter] insurer_id={} phase=strong query={:?} recalled={} prepared={} limit={}",
+        insurer_id,
+        name,
+        strong_recalled_count,
+        prepared.len(),
+        STRONG_RANK_PREFILTER_LIMIT
+    );
+    let mut ranked: Vec<RankedInsurerSearchDoc> = prepared
+        .into_iter()
+        .filter_map(|prepared| {
+            let PreparedRankCandidate {
+                hit_score,
+                doc,
+                features,
+                core_overlap: prepared_core_overlap,
+                group_full_match,
+                group_match_count,
+                group_total,
+                location_match_level,
+                ..
+            } = prepared;
+            #[cfg(debug_assertions)]
+            let classify_t0 = std::time::Instant::now();
+            let rule_rank = classify_insurer_candidate_name_match_from_features(&strong_query_variants, &features)?;
+            #[cfg(debug_assertions)]
+            {
+                strong_classify_elapsed += classify_t0.elapsed().as_secs_f64();
+            }
+            #[cfg(debug_assertions)]
+            let sort_key_t0 = std::time::Instant::now();
             let result_sort_key = insurer_result_sort_key(&name, &doc);
+            #[cfg(debug_assertions)]
+            {
+                strong_sort_key_elapsed += sort_key_t0.elapsed().as_secs_f64();
+            }
+            #[cfg(debug_assertions)]
+            let preferred_query_t0 = std::time::Instant::now();
             let preferred_query_rank = preferred_context.and_then(|preferred| {
-                preferred_query_rank(&preferred.primary_queries, &doc)
-                    .or_else(|| preferred_query_rank(&preferred.secondary_queries, &doc))
+                preferred_query_rank_from_features(&preferred.primary_queries, &features)
+                    .or_else(|| preferred_query_rank_from_features(&preferred.secondary_queries, &features))
             });
-            let (group_full_match, group_match_count, group_total) =
-                query_group_rank(&strong_query_variants, &doc).unwrap_or((false, 0, 0));
+            #[cfg(debug_assertions)]
+            {
+                strong_preferred_query_elapsed += preferred_query_t0.elapsed().as_secs_f64();
+            }
+            #[cfg(debug_assertions)]
+            let group_rank_t0 = std::time::Instant::now();
+            #[cfg(debug_assertions)]
+            {
+                strong_group_rank_elapsed += group_rank_t0.elapsed().as_secs_f64();
+            }
+            #[cfg(debug_assertions)]
+            let preferred_overlap_t0 = std::time::Instant::now();
             let preferred_overlap = preferred_context
-                .map(|preferred| preferred_group_overlap(&preferred.preferred_groups, &doc))
+                .map(|preferred| preferred_group_overlap_from_features(&preferred.preferred_groups, &features))
                 .unwrap_or(0);
+            #[cfg(debug_assertions)]
+            {
+                strong_preferred_overlap_elapsed += preferred_overlap_t0.elapsed().as_secs_f64();
+            }
             let (preferred_query_matched, preferred_query_tier, preferred_query_score, preferred_query_overlap) =
                 match preferred_query_rank {
                     Some((tier, score, overlap)) if tier < 3 => (true, tier, score, overlap),
                     _ => (false, u8::MAX, 0, 0),
                 };
-            let location_match_level = request_location_match_level(
-                req.province.as_deref(),
-                req.city.as_deref(),
-                req.district.as_deref(),
-                &doc.payload,
-            );
+            #[cfg(debug_assertions)]
+            {
+                strong_location_elapsed += 0.0;
+            }
+            #[cfg(debug_assertions)]
+            let gate_t0 = std::time::Instant::now();
             if !passes_search_gate(
                 rule_rank.tier,
                 group_full_match,
                 group_match_count,
-                rule_rank.core_overlap,
+                prepared_core_overlap,
                 location_match_level,
             ) {
+                #[cfg(debug_assertions)]
+                {
+                    strong_gate_elapsed += gate_t0.elapsed().as_secs_f64();
+                }
                 return None;
+            }
+            #[cfg(debug_assertions)]
+            {
+                strong_gate_elapsed += gate_t0.elapsed().as_secs_f64();
             }
             Some(RankedInsurerSearchDoc {
                 preferred_query_matched,
@@ -337,7 +694,7 @@ pub(crate) fn search_insurer_hospitals_inner_with_rewrite(
                 preferred_overlap,
                 rule_tier: rule_rank.tier,
                 rule_score: rule_rank.rule_score,
-                core_overlap: rule_rank.core_overlap,
+                core_overlap: prepared_core_overlap,
                 query_exact_rank: result_sort_key.exact_rank,
                 branch_like: result_sort_key.branch_like,
                 parenthesized: result_sort_key.parenthesized,
@@ -355,53 +712,141 @@ pub(crate) fn search_insurer_hospitals_inner_with_rewrite(
         strong_rank_t0.elapsed().as_secs_f64(),
         ranked.len()
     );
+    resolve_debug!(
+        "[insurer_rank_breakdown] insurer_id={} phase=strong query={:?} feature={:.3}s classify={:.3}s sort_key={:.3}s preferred_query={:.3}s group_rank={:.3}s preferred_overlap={:.3}s location={:.3}s gate={:.3}s",
+        insurer_id,
+        name,
+        strong_feature_elapsed,
+        strong_classify_elapsed,
+        strong_sort_key_elapsed,
+        strong_preferred_query_elapsed,
+        strong_group_rank_elapsed,
+        strong_preferred_overlap_elapsed,
+        strong_location_elapsed,
+        strong_gate_elapsed
+    );
 
     if should_expand_to_medium_query_variants(&ranked) && query_variants != strong_query_variants {
         #[cfg(debug_assertions)]
         let medium_recall_t0 = std::time::Instant::now();
         let recalled = recall_insurer_hospital_documents(search_service, &req, &query_variants, preferred_context)?;
+        let medium_recalled_count = recalled.len();
         resolve_debug!(
             "[insurer_recall_summary] insurer_id={} phase=medium query={:?} elapsed={:.3}s recalled_docs={}",
             insurer_id,
             name,
             medium_recall_t0.elapsed().as_secs_f64(),
-            recalled.len()
+            medium_recalled_count
         );
         #[cfg(debug_assertions)]
         let medium_rank_t0 = std::time::Instant::now();
-        ranked = recalled
-            .into_values()
-            .filter_map(|(hit_score, doc)| {
-                let rule_rank = classify_insurer_candidate_name_match(&query_variants, &doc)?;
+        #[cfg(debug_assertions)]
+        let medium_feature_elapsed = 0.0_f64;
+        #[cfg(debug_assertions)]
+        let mut medium_classify_elapsed = 0.0_f64;
+        #[cfg(debug_assertions)]
+        let mut medium_sort_key_elapsed = 0.0_f64;
+        #[cfg(debug_assertions)]
+        let mut medium_preferred_query_elapsed = 0.0_f64;
+        #[cfg(debug_assertions)]
+        let mut medium_group_rank_elapsed = 0.0_f64;
+        #[cfg(debug_assertions)]
+        let mut medium_preferred_overlap_elapsed = 0.0_f64;
+        #[cfg(debug_assertions)]
+        let mut medium_location_elapsed = 0.0_f64;
+        #[cfg(debug_assertions)]
+        let mut medium_gate_elapsed = 0.0_f64;
+        let prepared = prepare_rank_candidates(recalled, &query_variants, &req);
+        let prepared =
+            maybe_prefilter_rank_candidates(prepared, MEDIUM_RANK_PREFILTER_TRIGGER, MEDIUM_RANK_PREFILTER_LIMIT);
+        resolve_debug!(
+            "[insurer_prefilter] insurer_id={} phase=medium query={:?} recalled={} prepared={} limit={}",
+            insurer_id,
+            name,
+            medium_recalled_count,
+            prepared.len(),
+            MEDIUM_RANK_PREFILTER_LIMIT
+        );
+        ranked = prepared
+            .into_iter()
+            .filter_map(|prepared| {
+                let PreparedRankCandidate {
+                    hit_score,
+                    doc,
+                    features,
+                    core_overlap: prepared_core_overlap,
+                    group_full_match,
+                    group_match_count,
+                    group_total,
+                    location_match_level,
+                    ..
+                } = prepared;
+                #[cfg(debug_assertions)]
+                let classify_t0 = std::time::Instant::now();
+                let rule_rank = classify_insurer_candidate_name_match_from_features(&query_variants, &features)?;
+                #[cfg(debug_assertions)]
+                {
+                    medium_classify_elapsed += classify_t0.elapsed().as_secs_f64();
+                }
+                #[cfg(debug_assertions)]
+                let sort_key_t0 = std::time::Instant::now();
                 let result_sort_key = insurer_result_sort_key(&name, &doc);
+                #[cfg(debug_assertions)]
+                {
+                    medium_sort_key_elapsed += sort_key_t0.elapsed().as_secs_f64();
+                }
+                #[cfg(debug_assertions)]
+                let preferred_query_t0 = std::time::Instant::now();
                 let preferred_query_rank = preferred_context.and_then(|preferred| {
-                    preferred_query_rank(&preferred.primary_queries, &doc)
-                        .or_else(|| preferred_query_rank(&preferred.secondary_queries, &doc))
+                    preferred_query_rank_from_features(&preferred.primary_queries, &features)
+                        .or_else(|| preferred_query_rank_from_features(&preferred.secondary_queries, &features))
                 });
-                let (group_full_match, group_match_count, group_total) =
-                    query_group_rank(&query_variants, &doc).unwrap_or((false, 0, 0));
+                #[cfg(debug_assertions)]
+                {
+                    medium_preferred_query_elapsed += preferred_query_t0.elapsed().as_secs_f64();
+                }
+                #[cfg(debug_assertions)]
+                let group_rank_t0 = std::time::Instant::now();
+                #[cfg(debug_assertions)]
+                {
+                    medium_group_rank_elapsed += group_rank_t0.elapsed().as_secs_f64();
+                }
+                #[cfg(debug_assertions)]
+                let preferred_overlap_t0 = std::time::Instant::now();
                 let preferred_overlap = preferred_context
-                    .map(|preferred| preferred_group_overlap(&preferred.preferred_groups, &doc))
+                    .map(|preferred| preferred_group_overlap_from_features(&preferred.preferred_groups, &features))
                     .unwrap_or(0);
+                #[cfg(debug_assertions)]
+                {
+                    medium_preferred_overlap_elapsed += preferred_overlap_t0.elapsed().as_secs_f64();
+                }
                 let (preferred_query_matched, preferred_query_tier, preferred_query_score, preferred_query_overlap) =
                     match preferred_query_rank {
                         Some((tier, score, overlap)) if tier < 3 => (true, tier, score, overlap),
                         _ => (false, u8::MAX, 0, 0),
                     };
-                let location_match_level = request_location_match_level(
-                    req.province.as_deref(),
-                    req.city.as_deref(),
-                    req.district.as_deref(),
-                    &doc.payload,
-                );
+                #[cfg(debug_assertions)]
+                {
+                    medium_location_elapsed += 0.0;
+                }
+                #[cfg(debug_assertions)]
+                let gate_t0 = std::time::Instant::now();
                 if !passes_search_gate(
                     rule_rank.tier,
                     group_full_match,
                     group_match_count,
-                    rule_rank.core_overlap,
+                    prepared_core_overlap,
                     location_match_level,
                 ) {
+                    #[cfg(debug_assertions)]
+                    {
+                        medium_gate_elapsed += gate_t0.elapsed().as_secs_f64();
+                    }
                     return None;
+                }
+                #[cfg(debug_assertions)]
+                {
+                    medium_gate_elapsed += gate_t0.elapsed().as_secs_f64();
                 }
                 Some(RankedInsurerSearchDoc {
                     preferred_query_matched,
@@ -415,7 +860,7 @@ pub(crate) fn search_insurer_hospitals_inner_with_rewrite(
                     preferred_overlap,
                     rule_tier: rule_rank.tier,
                     rule_score: rule_rank.rule_score,
-                    core_overlap: rule_rank.core_overlap,
+                    core_overlap: prepared_core_overlap,
                     query_exact_rank: result_sort_key.exact_rank,
                     branch_like: result_sort_key.branch_like,
                     parenthesized: result_sort_key.parenthesized,
@@ -432,6 +877,19 @@ pub(crate) fn search_insurer_hospitals_inner_with_rewrite(
             name,
             medium_rank_t0.elapsed().as_secs_f64(),
             ranked.len()
+        );
+        resolve_debug!(
+            "[insurer_rank_breakdown] insurer_id={} phase=medium query={:?} feature={:.3}s classify={:.3}s sort_key={:.3}s preferred_query={:.3}s group_rank={:.3}s preferred_overlap={:.3}s location={:.3}s gate={:.3}s",
+            insurer_id,
+            name,
+            medium_feature_elapsed,
+            medium_classify_elapsed,
+            medium_sort_key_elapsed,
+            medium_preferred_query_elapsed,
+            medium_group_rank_elapsed,
+            medium_preferred_overlap_elapsed,
+            medium_location_elapsed,
+            medium_gate_elapsed
         );
     }
 
@@ -605,7 +1063,8 @@ pub(crate) fn search_insurer_candidates_for_variants(
     let mut ranked: Vec<RankedVariantCandidateDoc> = recalled
         .into_values()
         .filter_map(|(hit_score, doc)| {
-            let rule_rank = classify_insurer_candidate_name_match(query_variants, &doc)?;
+            let features = candidate_search_features(&doc);
+            let rule_rank = classify_insurer_candidate_name_match_from_features(query_variants, &features)?;
             let strength = super::variant_name_match_strength(query_variants, &doc);
             let result_sort_key = insurer_result_sort_key(&name, &doc);
             let location_match_level = request_location_match_level(

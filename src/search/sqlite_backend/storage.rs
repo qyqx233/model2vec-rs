@@ -255,6 +255,13 @@ pub(super) fn open_existing_store(settings: &SearchSettings, domain: SearchDomai
     Ok(guard.entry(key).or_insert_with(|| store.clone()).clone())
 }
 
+pub(crate) fn open_existing_insurer_store(settings: &SearchSettings) -> anyhow::Result<Arc<InsurerHospitalStore>> {
+    match open_existing_store(settings, SearchDomain::InsurerHospital)? {
+        SqliteStore::Insurer(store) => Ok(store),
+        SqliteStore::Hospital(_) => bail!("unexpected hospital store for insurer-hospital domain"),
+    }
+}
+
 fn open_or_create_store(settings: &SearchSettings, domain: SearchDomain) -> anyhow::Result<SqliteStore> {
     let sqlite_path = sqlite_db_path(settings, domain);
     if sqlite_path.exists() {
@@ -273,11 +280,20 @@ fn open_or_create_store(settings: &SearchSettings, domain: SearchDomain) -> anyh
     let index_dir = settings.sqlite_index_dir(domain);
     let store = match domain {
         SearchDomain::Hospital => SqliteStore::Hospital(Arc::new(HospitalStore::create_in_dir(&index_dir)?)),
-        SearchDomain::InsurerHospital => SqliteStore::Insurer(Arc::new(InsurerHospitalStore::create_in_dir(&index_dir)?)),
+        SearchDomain::InsurerHospital => {
+            SqliteStore::Insurer(Arc::new(InsurerHospitalStore::create_in_dir(&index_dir)?))
+        }
     };
 
     let mut guard = cache.lock().expect("sqlite store cache lock poisoned");
     Ok(guard.entry(key).or_insert_with(|| store.clone()).clone())
+}
+
+pub(crate) fn open_or_create_insurer_store(settings: &SearchSettings) -> anyhow::Result<Arc<InsurerHospitalStore>> {
+    match open_or_create_store(settings, SearchDomain::InsurerHospital)? {
+        SqliteStore::Insurer(store) => Ok(store),
+        SqliteStore::Hospital(_) => bail!("unexpected hospital store for insurer-hospital domain"),
+    }
 }
 
 fn sqlite_db_path(settings: &SearchSettings, domain: SearchDomain) -> PathBuf {

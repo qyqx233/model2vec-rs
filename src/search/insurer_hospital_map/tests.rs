@@ -5,12 +5,14 @@ use serde_json::json;
 use super::{
     admin_light_form, classify_insurer_candidate_name_match, compare_candidates_by_grouped_token_rerank,
     compare_insurer_result_docs_for_query, distinctive_name_search_tokens, extract_explicit_ordinals,
-    has_explicit_ordinal_conflict, insurer_candidate_location_conflicts_with_hospital, insurer_name_search_variants,
-    insurer_search_query_variants, is_absolutely_safe_hospital_conversion, limit_insurer_bm25_queries,
-    query_candidate_grouped_token_rerank_score, query_candidate_strength, request_location_match_level,
-    resolve_candidate_has_explicit_ordinal_conflict, search_insurer_hospitals_single_query,
-    should_keep_raw_query_result, should_prefer_raw_candidate_over_resolved_hospital, InsurerHospitalSearchCandidate,
-    InsurerHospitalSearchRequest, InsurerHospitalSingleQuerySearchRequest, LocationMatchLevel, QueryVariantTier,
+    grouped_token_rerank_score_value, has_explicit_ordinal_conflict,
+    insurer_candidate_location_conflicts_with_hospital, insurer_name_search_variants, insurer_search_query_variants,
+    is_absolutely_safe_hospital_conversion, limit_insurer_bm25_queries, query_candidate_grouped_token_rerank_score,
+    query_candidate_strength, query_embedded_location, query_embedded_location_match_level,
+    request_location_match_level, resolve_candidate_has_explicit_ordinal_conflict,
+    search_insurer_hospitals_single_query, should_keep_raw_query_result,
+    should_prefer_raw_candidate_over_resolved_hospital, InsurerHospitalSearchCandidate, InsurerHospitalSearchRequest,
+    InsurerHospitalSingleQuerySearchRequest, LocationMatchLevel, QueryVariantTier,
     INSURER_CANDIDATE_SOURCE_NAME_SEARCH,
 };
 use crate::search::{
@@ -92,6 +94,37 @@ fn test_request_location_match_level_prefers_district_and_flags_conflict() {
     assert_eq!(
         request_location_match_level(Some("广东省"), Some("广州市"), Some(""), &payload),
         LocationMatchLevel::ExactCity
+    );
+}
+
+#[test]
+fn test_query_embedded_location_extracts_province_city_and_district() {
+    let qifu = query_embedded_location("广东祈福医院有限公司");
+    assert_eq!(qifu.province.as_deref(), Some("广东省"));
+    assert_eq!(qifu.city.as_deref(), None);
+    assert_eq!(qifu.district.as_deref(), None);
+
+    let pudong = query_embedded_location("上海市浦东新区人民医院");
+    assert_eq!(pudong.province.as_deref(), Some("上海市"));
+    assert_eq!(pudong.city.as_deref(), Some("上海市"));
+    assert_eq!(pudong.district.as_deref(), Some("浦东新区"));
+
+    let guangzhou = query_embedded_location("广州市皮肤病医院");
+    assert_eq!(guangzhou.province.as_deref(), None);
+    assert_eq!(guangzhou.city.as_deref(), Some("广州"));
+    assert_eq!(guangzhou.district.as_deref(), None);
+}
+
+#[test]
+fn test_query_embedded_location_match_level_flags_city_conflict() {
+    let payload = json!({
+        "pv": "上海市",
+        "ct": "上海市",
+        "dt": "静安区"
+    });
+    assert_eq!(
+        query_embedded_location_match_level("广州市皮肤病医院", &payload),
+        LocationMatchLevel::Conflict
     );
 }
 
@@ -333,6 +366,45 @@ fn test_grouped_token_rerank_prefers_suzhou_city_hospital_over_maternity_hospita
     );
     assert_eq!(
         compare_candidates_by_grouped_token_rerank(query, &north, &maternity),
+        std::cmp::Ordering::Less
+    );
+}
+
+#[test]
+fn test_grouped_token_rerank_prefers_qifu_hospital_over_guangdong_sports_hospital() {
+    let query = "广东祈福医院有限公司";
+    let qifu = InsurerHospitalSearchCandidate {
+        id: "zj\t0017050".to_string(),
+        canonical_code: "0017050".to_string(),
+        insurer_hospital_code: "0017050".to_string(),
+        insurer_hospital_name: "广州中医药大学祈福医院".to_string(),
+        standard_hospital_id: None,
+        standard_hospital_name: None,
+        source: INSURER_CANDIDATE_SOURCE_NAME_SEARCH.to_string(),
+        score: 11.22,
+        payload: json!({}),
+    };
+    let sports = InsurerHospitalSearchCandidate {
+        id: "zj\t0016544".to_string(),
+        canonical_code: "0016544".to_string(),
+        insurer_hospital_code: "0016544".to_string(),
+        insurer_hospital_name: "广东体育医院".to_string(),
+        standard_hospital_id: None,
+        standard_hospital_name: None,
+        source: INSURER_CANDIDATE_SOURCE_NAME_SEARCH.to_string(),
+        score: 7.30,
+        payload: json!({}),
+    };
+
+    let qifu_strength = query_candidate_grouped_token_rerank_score(query, &qifu);
+    let sports_strength = query_candidate_grouped_token_rerank_score(query, &sports);
+
+    assert!(
+        grouped_token_rerank_score_value(qifu_strength, false)
+            > grouped_token_rerank_score_value(sports_strength, false)
+    );
+    assert_eq!(
+        compare_candidates_by_grouped_token_rerank(query, &qifu, &sports),
         std::cmp::Ordering::Less
     );
 }

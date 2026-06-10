@@ -1,17 +1,28 @@
 use std::collections::HashMap;
 
 use anyhow::{anyhow, bail};
+use medical_search_sqlite::SqliteInsurerHospitalAnswer;
 
 use crate::search::{
-    bm25::SearchService, document_import::SearchDocument, domain::SearchDomain, settings::SearchSettings,
+    bm25::SearchService,
+    document_import::SearchDocument,
+    domain::SearchDomain,
+    hospital_resolver::{normalize_hospital, HospitalNormalizeRequest},
+    settings::SearchSettings,
+    sqlite_backend::{open_existing_insurer_store, open_or_create_insurer_store},
 };
 
 use super::{
     ids::{is_no_hospital_code, map_doc_id, now_iso, text_value},
     import::{build_document, record_from_document, source_from_document},
-    model::{CreateMissingHospitalRequest, InsurerHospitalMapLookup, ManualConfirmRequest},
+    model::{
+        CreateMissingHospitalRequest, InsurerHospitalAnswerUpsertResponse, InsurerHospitalMapLookup,
+        ManualConfirmRequest, StandardHospitalMatchRecord, UpsertInsurerHospitalAnswerRequest,
+    },
     NO_HOSPITAL_CODE,
 };
+
+const OTHER_HOSPITAL_NAMES: [&str; 2] = ["其他医院", "其它医院"];
 
 pub(crate) fn existing_records(search_service: &SearchService) -> anyhow::Result<HashMap<String, SearchDocument>> {
     if !search_service.is_store_loaded(SearchDomain::InsurerHospital) {
@@ -126,4 +137,132 @@ pub fn manual_confirm(
     Ok(InsurerHospitalMapLookup {
         map: record_from_document(&updated)?,
     })
+}
+
+pub fn upsert_insurer_hospital_answer(
+    settings: &SearchSettings,
+    search_service: &SearchService,
+    req: UpsertInsurerHospitalAnswerRequest,
+) -> anyhow::Result<InsurerHospitalAnswerUpsertResponse> {
+    let insurer_id = text_value(&req.insurer_id);
+    if insurer_id.is_empty() {
+        bail!("insurer_id is empty");
+    }
+
+    let query_hospital_name = text_value(&req.query_hospital_name);
+    if query_hospital_name.is_empty() {
+        bail!("query_hospital_name is empty");
+    }
+
+    let insurer_hospital_name = text_value(&req.insurer_hospital_name);
+    if insurer_hospital_name.is_empty() {
+        bail!("insurer_hospital_name is empty");
+    }
+    let source = match req.source.as_deref().map(text_value) {
+        Some(source) if !source.is_empty() => source,
+        _ => "admin_api".to_string(),
+    };
+
+    let store = if is_no_hospital_placeholder(&insurer_hospital_name) {
+        open_or_create_insurer_store(settings)?
+    } else {
+        open_existing_insurer_store(settings)?
+    };
+    if is_no_hospital_placeholder(&insurer_hospital_name) {
+        let answer = SqliteInsurerHospitalAnswer {
+            insurer_id: insurer_id.clone(),
+            query_name: query_hospital_name.clone(),
+            matched_insurer_hospital_id: format!("{insurer_id}\t{NO_HOSPITAL_CODE}\t{query_hospital_name}"),
+            matched_insurer_hospital_code: NO_HOSPITAL_CODE.to_string(),
+            matched_insurer_hospital_name: query_hospital_name.clone(),
+            standard_hospital_id: None,
+            standard_hospital_name: None,
+            answer_type: "missing_hospital".to_string(),
+            source: source.clone(),
+            confidence: 100,
+        };
+
+        store.upsert_insurer_hospital_answer(answer)?;
+        let stored = store
+            .get_insurer_hospital_answer(&insurer_id, &query_hospital_name)?
+            .ok_or_else(|| anyhow!("insurer hospital answer is missing after upsert"))?;
+
+        return Ok(InsurerHospitalAnswerUpsertResponse {
+            answer: stored,
+            standard_hospital_match: None,
+        });
+    }
+
+    let matches = store.find_insurer_hospital_documents_by_name(&insurer_id, &insurer_hospital_name)?;
+    let matched_doc = match matches.len() {
+        0 => bail!("insurer_hospital_name was not found by normalized exact name"),
+        1 => matches
+            .into_iter()
+            .next()
+            .expect("single insurer hospital match must exist"),
+        count => bail!("insurer_hospital_name matched {count} insurer hospital rows by normalized exact name"),
+    };
+
+    let standard_match = standard_hospital_match(search_service, &query_hospital_name)?;
+    let answer = SqliteInsurerHospitalAnswer {
+        insurer_id: insurer_id.clone(),
+        query_name: query_hospital_name.clone(),
+        matched_insurer_hospital_id: matched_doc.id.clone(),
+        matched_insurer_hospital_code: text_value(
+            &super::payload_text(&matched_doc.payload, &["insurer_hospital_code"]).unwrap_or_default(),
+        ),
+        matched_insurer_hospital_name: matched_doc.canonical_name.clone(),
+        standard_hospital_id: standard_match.as_ref().map(|candidate| candidate.id.clone()),
+        standard_hospital_name: standard_match.as_ref().map(|candidate| candidate.name.clone()),
+        answer_type: "manual".to_string(),
+        source,
+        confidence: 100,
+    };
+
+    store.upsert_insurer_hospital_answer(answer)?;
+    let stored = store
+        .get_insurer_hospital_answer(&insurer_id, &query_hospital_name)?
+        .ok_or_else(|| anyhow!("insurer hospital answer is missing after upsert"))?;
+
+    Ok(InsurerHospitalAnswerUpsertResponse {
+        answer: stored,
+        standard_hospital_match: standard_match.map(|candidate| StandardHospitalMatchRecord {
+            id: candidate.id,
+            name: candidate.name,
+            score: candidate.score,
+            reasons: candidate.reasons,
+        }),
+    })
+}
+
+fn is_no_hospital_placeholder(value: &str) -> bool {
+    OTHER_HOSPITAL_NAMES.contains(&value.trim())
+}
+
+fn standard_hospital_match(
+    search_service: &SearchService,
+    query_hospital_name: &str,
+) -> anyhow::Result<Option<crate::search::hospital_resolver::HospitalCandidate>> {
+    let response = normalize_hospital(
+        search_service,
+        HospitalNormalizeRequest {
+            name: query_hospital_name.to_string(),
+            province: None,
+            city: None,
+            district: None,
+            limit: Some(1),
+        },
+    )?;
+    let Some(candidate) = response.candidates.into_iter().next() else {
+        return Ok(None);
+    };
+
+    let is_clear_match = candidate.score >= 90
+        || candidate.confidence >= 0.9
+        || candidate
+            .reasons
+            .iter()
+            .any(|reason| matches!(reason.as_str(), "variant_exact" | "name_exact" | "alias_exact"));
+
+    Ok(is_clear_match.then_some(candidate))
 }

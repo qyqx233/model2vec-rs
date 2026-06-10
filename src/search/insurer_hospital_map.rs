@@ -28,11 +28,12 @@ pub(crate) use model::AcceptState;
 pub(crate) use model::LocationMatchLevel;
 pub(crate) use model::QueryVariantTier;
 pub use model::{
-    CreateMissingHospitalRequest, InsurerHospitalAgentSearchRequest, InsurerHospitalMapImportRequest,
-    InsurerHospitalMapImportResponse, InsurerHospitalMapLookup, InsurerHospitalMapRecord,
-    InsurerHospitalResolveRequest, InsurerHospitalResolveResponse, InsurerHospitalSearchCandidate,
-    InsurerHospitalSearchRequest, InsurerHospitalSearchResponse, InsurerHospitalSingleQuerySearchRequest,
-    ManualConfirmRequest,
+    CreateMissingHospitalRequest, InsurerHospitalAgentSearchRequest, InsurerHospitalAnswerUpsertResponse,
+    InsurerHospitalMapImportRequest, InsurerHospitalMapImportResponse, InsurerHospitalMapLookup,
+    InsurerHospitalMapRecord, InsurerHospitalResolveRequest, InsurerHospitalResolveResponse,
+    InsurerHospitalSearchCandidate, InsurerHospitalSearchRequest, InsurerHospitalSearchResponse,
+    InsurerHospitalSingleQuerySearchRequest, ManualConfirmRequest, StandardHospitalMatchRecord,
+    UpsertInsurerHospitalAnswerRequest,
 };
 use model::{PreferredContext, QueryVariant};
 pub use resolve::resolve_insurer_hospital;
@@ -41,7 +42,7 @@ pub use search_api::{
     search_insurer_hospitals, search_insurer_hospitals_for_agent, search_insurer_hospitals_single_query,
 };
 use store::hospital_doc;
-pub use store::{create_missing_hospital, lookup, manual_confirm};
+pub use store::{create_missing_hospital, lookup, manual_confirm, upsert_insurer_hospital_answer};
 
 pub const NO_HOSPITAL_CODE: &str = "NO_HOSPITAL";
 pub const NO_HOSPITAL_NAME: &str = "医院不存在";
@@ -171,6 +172,43 @@ const GROUP_EDIT_LOCATION_MARKERS: [&str; 12] = [
     "路", "街", "巷", "胡同", "社区", "村", "镇", "乡", "桥", "里", "大道", "道",
 ];
 const GROUP_EDIT_ADMIN_SUFFIXES: [&str; 8] = ["省", "市", "区", "县", "镇", "乡", "街道", "新区"];
+const COMPANY_NAME_SUFFIXES: [&str; 5] = ["有限责任公司", "股份有限公司", "有限公司", "有限合伙", "普通合伙"];
+const SHORT_ADMIN_PREFIXES: [&str; 34] = [
+    "北京",
+    "上海",
+    "天津",
+    "重庆",
+    "河北",
+    "山西",
+    "辽宁",
+    "吉林",
+    "黑龙江",
+    "江苏",
+    "浙江",
+    "安徽",
+    "福建",
+    "江西",
+    "山东",
+    "河南",
+    "湖北",
+    "湖南",
+    "广东",
+    "海南",
+    "四川",
+    "贵州",
+    "云南",
+    "陕西",
+    "甘肃",
+    "青海",
+    "台湾",
+    "内蒙古",
+    "广西",
+    "西藏",
+    "宁夏",
+    "新疆",
+    "香港",
+    "澳门",
+];
 const RAW_GROUP_EDIT_STRONG_MIN: i32 = 72;
 const RAW_GROUP_EDIT_KEEP_MIN: i32 = 70;
 const RAW_RULE_SCORE_STRONG_MIN: i32 = 75;
@@ -190,10 +228,14 @@ fn normalized_values_equal(left: &str, right: &str) -> bool {
     normalize_text(left) == normalize_text(right)
 }
 
+fn normalized_or_admin_light_equal(left: &str, right: &str) -> bool {
+    normalized_values_equal(left, right) || admin_light_form(left) == admin_light_form(right)
+}
+
 fn input_payload_field_matches(input: Option<&str>, payload: &Value, keys: &[&str]) -> Option<bool> {
     let input = input.map(str::trim).filter(|value| !value.is_empty())?;
     let payload_value = payload_text(payload, keys)?;
-    Some(normalized_values_equal(input, &payload_value))
+    Some(normalized_or_admin_light_equal(input, &payload_value))
 }
 
 pub(crate) fn request_location_match_level(
@@ -223,6 +265,171 @@ pub(crate) fn request_location_match_level(
     }
 
     LocationMatchLevel::Unknown
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct QueryEmbeddedLocation {
+    pub(crate) province: Option<String>,
+    pub(crate) city: Option<String>,
+    pub(crate) district: Option<String>,
+}
+
+const FULL_PROVINCE_NAMES: [(&str, &str); 34] = [
+    ("北京市", "北京市"),
+    ("上海市", "上海市"),
+    ("天津市", "天津市"),
+    ("重庆市", "重庆市"),
+    ("河北省", "河北省"),
+    ("山西省", "山西省"),
+    ("辽宁省", "辽宁省"),
+    ("吉林省", "吉林省"),
+    ("黑龙江省", "黑龙江省"),
+    ("江苏省", "江苏省"),
+    ("浙江省", "浙江省"),
+    ("安徽省", "安徽省"),
+    ("福建省", "福建省"),
+    ("江西省", "江西省"),
+    ("山东省", "山东省"),
+    ("河南省", "河南省"),
+    ("湖北省", "湖北省"),
+    ("湖南省", "湖南省"),
+    ("广东省", "广东省"),
+    ("海南省", "海南省"),
+    ("四川省", "四川省"),
+    ("贵州省", "贵州省"),
+    ("云南省", "云南省"),
+    ("陕西省", "陕西省"),
+    ("甘肃省", "甘肃省"),
+    ("青海省", "青海省"),
+    ("台湾省", "台湾省"),
+    ("内蒙古自治区", "内蒙古自治区"),
+    ("广西壮族自治区", "广西壮族自治区"),
+    ("西藏自治区", "西藏自治区"),
+    ("宁夏回族自治区", "宁夏回族自治区"),
+    ("新疆维吾尔自治区", "新疆维吾尔自治区"),
+    ("香港特别行政区", "香港特别行政区"),
+    ("澳门特别行政区", "澳门特别行政区"),
+];
+
+fn short_province_full_name(short: &str) -> Option<&'static str> {
+    match short {
+        "北京" => Some("北京市"),
+        "上海" => Some("上海市"),
+        "天津" => Some("天津市"),
+        "重庆" => Some("重庆市"),
+        "河北" => Some("河北省"),
+        "山西" => Some("山西省"),
+        "辽宁" => Some("辽宁省"),
+        "吉林" => Some("吉林省"),
+        "黑龙江" => Some("黑龙江省"),
+        "江苏" => Some("江苏省"),
+        "浙江" => Some("浙江省"),
+        "安徽" => Some("安徽省"),
+        "福建" => Some("福建省"),
+        "江西" => Some("江西省"),
+        "山东" => Some("山东省"),
+        "河南" => Some("河南省"),
+        "湖北" => Some("湖北省"),
+        "湖南" => Some("湖南省"),
+        "广东" => Some("广东省"),
+        "海南" => Some("海南省"),
+        "四川" => Some("四川省"),
+        "贵州" => Some("贵州省"),
+        "云南" => Some("云南省"),
+        "陕西" => Some("陕西省"),
+        "甘肃" => Some("甘肃省"),
+        "青海" => Some("青海省"),
+        "台湾" => Some("台湾省"),
+        "内蒙古" => Some("内蒙古自治区"),
+        "广西" => Some("广西壮族自治区"),
+        "西藏" => Some("西藏自治区"),
+        "宁夏" => Some("宁夏回族自治区"),
+        "新疆" => Some("新疆维吾尔自治区"),
+        "香港" => Some("香港特别行政区"),
+        "澳门" => Some("澳门特别行政区"),
+        _ => None,
+    }
+}
+
+fn take_leading_admin_segment(value: &str, suffixes: &[&str]) -> Option<(String, String)> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut ends = trimmed
+        .char_indices()
+        .map(|(idx, ch)| idx + ch.len_utf8())
+        .collect::<Vec<_>>();
+    if *ends.last().unwrap_or(&0) != trimmed.len() {
+        ends.push(trimmed.len());
+    }
+    for end in ends {
+        let prefix = trimmed[..end].trim();
+        if prefix.is_empty() {
+            continue;
+        }
+        if suffixes.iter().any(|suffix| prefix.ends_with(suffix)) {
+            let rest = trimmed[end..].trim().to_string();
+            return Some((prefix.to_string(), rest));
+        }
+    }
+    None
+}
+
+pub(crate) fn query_embedded_location(query: &str) -> QueryEmbeddedLocation {
+    let mut current = query.trim().to_string();
+    let mut location = QueryEmbeddedLocation::default();
+
+    for (full, canonical) in FULL_PROVINCE_NAMES {
+        if let Some(rest) = current.strip_prefix(full) {
+            location.province = Some(canonical.to_string());
+            current = rest.trim().to_string();
+            if matches!(canonical, "北京市" | "上海市" | "天津市" | "重庆市") {
+                location.city = Some(canonical.to_string());
+            }
+            break;
+        }
+    }
+
+    if location.province.is_none() {
+        for short in SHORT_ADMIN_PREFIXES {
+            if let Some(rest) = current.strip_prefix(short) {
+                if let Some(full) = short_province_full_name(short) {
+                    location.province = Some(full.to_string());
+                    current = rest.trim().to_string();
+                    if matches!(full, "北京市" | "上海市" | "天津市" | "重庆市") {
+                        location.city = Some(full.to_string());
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    if location.city.is_none() {
+        if let Some((city, rest)) = take_leading_admin_segment(&current, &["市", "州", "地区", "盟"]) {
+            location.city = Some(city);
+            current = rest;
+        }
+    }
+
+    if let Some((district, _rest)) =
+        take_leading_admin_segment(&current, &["新区", "街道", "区", "县", "旗", "镇", "乡"])
+    {
+        location.district = Some(district);
+    }
+
+    location
+}
+
+pub(crate) fn query_embedded_location_match_level(query: &str, payload: &Value) -> LocationMatchLevel {
+    let location = query_embedded_location(query);
+    request_location_match_level(
+        location.province.as_deref(),
+        location.city.as_deref(),
+        location.district.as_deref(),
+        payload,
+    )
 }
 
 pub(crate) fn filtered_candidate(hit_score: f32, doc: SearchDocument, source: &str) -> InsurerHospitalSearchCandidate {
@@ -540,6 +747,16 @@ fn strip_leading_admin_segments(value: &str) -> Vec<String> {
     let mut seen = HashSet::new();
     'outer: loop {
         for prefix in ["北京市", "北京", "上海市", "上海", "天津市", "天津", "重庆市", "重庆"] {
+            if let Some(rest) = current.strip_prefix(prefix) {
+                let rest = rest.trim();
+                if !rest.is_empty() && has_hospital_like_tail(rest) && seen.insert(rest.to_string()) {
+                    values.push(rest.to_string());
+                    current = rest.to_string();
+                    continue 'outer;
+                }
+            }
+        }
+        for prefix in SHORT_ADMIN_PREFIXES {
             if let Some(rest) = current.strip_prefix(prefix) {
                 let rest = rest.trim();
                 if !rest.is_empty() && has_hospital_like_tail(rest) && seen.insert(rest.to_string()) {
@@ -1211,16 +1428,73 @@ fn is_low_information_name_match_variant(query: &str) -> bool {
     group_count < 2 && distinctive_count < 2
 }
 
+fn strip_company_name_suffix(name: &str) -> Option<String> {
+    let trimmed = name.trim();
+    for suffix in COMPANY_NAME_SUFFIXES {
+        if let Some(stem) = trimmed.strip_suffix(suffix) {
+            let stripped = stem.trim();
+            if !stripped.is_empty() {
+                return Some(stripped.to_string());
+            }
+        }
+    }
+    None
+}
+
 fn ranking_name_match_queries(queries: &[String]) -> Vec<String> {
-    let filtered = queries
+    let mut expanded = Vec::new();
+
+    let mut push_variant = |value: String| {
+        if !expanded.iter().any(|existing| existing == &value) {
+            expanded.push(value);
+        }
+    };
+
+    for query in queries {
+        push_variant(query.clone());
+        for stripped in strip_leading_admin_segments(query) {
+            push_variant(stripped);
+        }
+        if let Some(stripped) = strip_company_name_suffix(query) {
+            push_variant(stripped.clone());
+            for admin_stripped in strip_leading_admin_segments(&stripped) {
+                push_variant(admin_stripped);
+            }
+        }
+    }
+
+    let filtered = expanded
         .iter()
         .filter(|query| !is_low_information_name_match_variant(query))
         .cloned()
         .collect::<Vec<_>>();
     if filtered.is_empty() {
-        queries.to_vec()
+        expanded
     } else {
         filtered
+    }
+}
+
+pub(crate) fn fuzzy_ranking_name_match_queries(queries: &[String]) -> Vec<String> {
+    let mut fuzzy = Vec::new();
+
+    for query in ranking_name_match_queries(queries) {
+        let (outer, _) = parenthesized_query_parts(&query);
+        let candidate = if !outer.is_empty() && outer != query.trim() {
+            outer
+        } else {
+            query
+        };
+
+        if !candidate.trim().is_empty() && !fuzzy.iter().any(|existing| existing == &candidate) {
+            fuzzy.push(candidate);
+        }
+    }
+
+    if fuzzy.is_empty() {
+        ranking_name_match_queries(queries)
+    } else {
+        fuzzy
     }
 }
 
@@ -2159,12 +2433,41 @@ pub(crate) fn query_candidate_strength(query: &str, candidate: &InsurerHospitalS
     name_match_strength(query, &candidate_names)
 }
 
+pub(crate) fn grouped_token_rerank_score_value(strength: NameMatchStrength, branch_like: bool) -> i32 {
+    let exact_bonus = match strength.exact_rank {
+        0 => 200,
+        1 => 120,
+        _ => 0,
+    };
+    let full_match_bonus = if strength.full_match { 120 } else { 0 };
+    let branch_penalty = if branch_like { 40 } else { 0 };
+
+    strength.composite_score * 10
+        + strength.group_edit_score * 4
+        + strength.edit_similarity * 2
+        + strength.match_count * 30
+        + strength.distinctive_match_count * 20
+        + exact_bonus
+        + full_match_bonus
+        - branch_penalty
+}
+
 #[allow(dead_code)]
 pub(crate) fn query_candidate_grouped_token_rerank_score(
     query: &str,
     candidate: &InsurerHospitalSearchCandidate,
 ) -> NameMatchStrength {
-    name_match_strength(query, &[candidate.insurer_hospital_name.as_str()])
+    let branch_like = is_branch_like_name(&candidate.insurer_hospital_name);
+    ranking_name_match_queries(&[query.to_string()])
+        .into_iter()
+        .map(|variant| name_match_strength(&variant, &[candidate.insurer_hospital_name.as_str()]))
+        .max_by(|left, right| {
+            grouped_token_rerank_score_value(*left, branch_like)
+                .cmp(&grouped_token_rerank_score_value(*right, branch_like))
+                .then_with(|| right.composite_score.cmp(&left.composite_score))
+                .then_with(|| left.exact_rank.cmp(&right.exact_rank))
+        })
+        .unwrap_or_else(|| name_match_strength(query, &[candidate.insurer_hospital_name.as_str()]))
 }
 
 #[allow(dead_code)]
@@ -2177,20 +2480,25 @@ pub(crate) fn compare_candidates_by_grouped_token_rerank(
     let right_strength = query_candidate_grouped_token_rerank_score(query, right);
     let left_name_len = left.insurer_hospital_name.chars().count();
     let right_name_len = right.insurer_hospital_name.chars().count();
+    let left_branch_like = is_branch_like_name(&left.insurer_hospital_name);
+    let right_branch_like = is_branch_like_name(&right.insurer_hospital_name);
+    let left_rank_score = grouped_token_rerank_score_value(left_strength, left_branch_like);
+    let right_rank_score = grouped_token_rerank_score_value(right_strength, right_branch_like);
 
-    right_strength
-        .full_match
-        .cmp(&left_strength.full_match)
+    right_rank_score
+        .cmp(&left_rank_score)
+        .then_with(|| left_strength.exact_rank.cmp(&right_strength.exact_rank))
+        .then_with(|| right_strength.full_match.cmp(&left_strength.full_match))
         .then_with(|| right_strength.match_count.cmp(&left_strength.match_count))
         .then_with(|| {
             right_strength
                 .distinctive_match_count
                 .cmp(&left_strength.distinctive_match_count)
         })
-        .then_with(|| right_strength.group_edit_score.cmp(&left_strength.group_edit_score))
         .then_with(|| right_strength.composite_score.cmp(&left_strength.composite_score))
-        .then_with(|| left_strength.exact_rank.cmp(&right_strength.exact_rank))
+        .then_with(|| right_strength.group_edit_score.cmp(&left_strength.group_edit_score))
         .then_with(|| right_strength.edit_similarity.cmp(&left_strength.edit_similarity))
+        .then_with(|| left_branch_like.cmp(&right_branch_like))
         .then_with(|| left_name_len.cmp(&right_name_len))
         .then_with(|| left.insurer_hospital_code.cmp(&right.insurer_hospital_code))
         .then_with(|| left.id.cmp(&right.id))

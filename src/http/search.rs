@@ -44,9 +44,10 @@ use crate::{
             HospitalCandidate, HospitalNormalizeRequest,
         },
         insurer_hospital_map::{
-            compare_candidates_by_grouped_token_rerank, is_absolutely_safe_hospital_conversion, lookup,
-            query_candidate_is_exact_or_admin_light, query_candidate_strength, request_location_match_level,
-            search_insurer_hospitals_for_agent, search_insurer_hospitals_single_query,
+            compare_candidates_by_grouped_token_rerank, grouped_token_rerank_score_value,
+            is_absolutely_safe_hospital_conversion, lookup, query_candidate_grouped_token_rerank_score,
+            query_candidate_is_exact_or_admin_light, query_candidate_strength, query_embedded_location_match_level,
+            request_location_match_level, search_insurer_hospitals_for_agent, search_insurer_hospitals_single_query,
             search_insurer_hospitals_single_query_without_rewrite, AcceptState, InsurerHospitalAgentSearchRequest,
             InsurerHospitalMapLookup, InsurerHospitalResolveRequest, InsurerHospitalSearchCandidate,
             InsurerHospitalSearchResponse, InsurerHospitalSingleQuerySearchRequest, LocationMatchLevel,
@@ -157,10 +158,6 @@ pub(crate) fn read_routes() -> Router<Arc<SearchAppState>> {
         .route(
             "/insurer-hospital-map/{insurer_id}/{code}",
             get(insurer_hospital_map_handler),
-        )
-        .route(
-            "/v0/insurer-hospital/resolve-relaxed",
-            post(insurer_hospital_resolve_relaxed_handler),
         )
         .route(
             "/v2/insurer-hospital/resolve-relaxed",
@@ -397,45 +394,28 @@ async fn insurer_hospital_agent_search_handler(
 }
 
 #[cfg(feature = "search")]
-async fn insurer_hospital_resolve_relaxed_handler(
-    State(state): State<Arc<SearchAppState>>,
-    Json(body): Json<InsurerHospitalResolveRequestBody>,
-) -> Result<Json<InsurerHospitalResolveTop1HandlerResponse>, (StatusCode, Json<ErrorResponse>)> {
-    handle_insurer_hospital_resolve_relaxed(Arc::clone(&state.service), body, false).await
-}
-
-#[cfg(feature = "search")]
 async fn insurer_hospital_resolve_relaxed_v2_handler(
     State(state): State<Arc<SearchAppState>>,
     Json(body): Json<InsurerHospitalResolveRequestBody>,
 ) -> Result<Json<InsurerHospitalResolveTop1HandlerResponse>, (StatusCode, Json<ErrorResponse>)> {
-    handle_insurer_hospital_resolve_relaxed(Arc::clone(&state.service), body, true).await
+    handle_insurer_hospital_resolve_relaxed(Arc::clone(&state.service), body).await
 }
 
 #[cfg(feature = "search")]
 async fn handle_insurer_hospital_resolve_relaxed(
     service: Arc<SearchService>,
     body: InsurerHospitalResolveRequestBody,
-    use_sqlite_answers: bool,
 ) -> Result<Json<InsurerHospitalResolveTop1HandlerResponse>, (StatusCode, Json<ErrorResponse>)> {
     match body {
         InsurerHospitalResolveRequestBody::Single(body) => {
             validate_insurer_hospital_resolve_request(&body)
                 .map_err(|e| json_error(StatusCode::BAD_REQUEST, e.to_string()))?;
             let service = Arc::clone(&service);
-            if !use_sqlite_answers {
-                ensure_resolve_domains_ready(&service)?;
-            }
-            let record = tokio::task::spawn_blocking(move || {
-                if use_sqlite_answers {
-                    resolve_relaxed_top1_with_sqlite_answers(&service, &body)
-                } else {
-                    resolve_relaxed_top1(&service, &body)
-                }
-            })
-            .await
-            .map_err(|e| json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("resolve task panicked: {e}")))?
-            .map_err(|e| json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            ensure_resolve_domains_ready(&service)?;
+            let record = tokio::task::spawn_blocking(move || resolve_relaxed_top1_with_sqlite_answers(&service, &body))
+                .await
+                .map_err(|e| json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("resolve task panicked: {e}")))?
+                .map_err(|e| json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
             Ok(Json(InsurerHospitalResolveTop1HandlerResponse::Single(record)))
         }
         InsurerHospitalResolveRequestBody::Batch(body) => {
@@ -455,11 +435,8 @@ async fn handle_insurer_hospital_resolve_relaxed(
                 validate_insurer_hospital_resolve_request(request)
                     .map_err(|e| json_error(StatusCode::BAD_REQUEST, e.to_string()))?;
             }
-            if !use_sqlite_answers {
-                ensure_resolve_domains_ready(&service)?;
-            }
-            let results =
-                resolve_insurer_hospital_relaxed_batch(Arc::clone(&service), body.requests, use_sqlite_answers).await?;
+            ensure_resolve_domains_ready(&service)?;
+            let results = resolve_insurer_hospital_relaxed_batch(Arc::clone(&service), body.requests).await?;
             Ok(Json(InsurerHospitalResolveTop1HandlerResponse::Batch(
                 InsurerHospitalResolveBatchResponse { results },
             )))
@@ -504,7 +481,6 @@ fn validate_insurer_hospital_resolve_request(body: &InsurerHospitalResolveReques
 async fn resolve_insurer_hospital_relaxed_batch(
     service: Arc<SearchService>,
     requests: Vec<InsurerHospitalResolveRequest>,
-    use_sqlite_answers: bool,
 ) -> Result<Vec<InsurerHospitalResolveTop1Record>, (StatusCode, Json<ErrorResponse>)> {
     let total = requests.len();
     let concurrency = std::thread::available_parallelism()
@@ -523,11 +499,7 @@ async fn resolve_insurer_hospital_relaxed_batch(
         };
         let service = Arc::clone(&service);
         join_set.spawn_blocking(move || {
-            let record = if use_sqlite_answers {
-                resolve_relaxed_top1_with_sqlite_answers(&service, &request)?
-            } else {
-                resolve_relaxed_top1(&service, &request)?
-            };
+            let record = resolve_relaxed_top1_with_sqlite_answers(&service, &request)?;
             Ok::<_, anyhow::Error>((index, record))
         });
     }
@@ -545,11 +517,7 @@ async fn resolve_insurer_hospital_relaxed_batch(
         if let Some((next_index, next_request)) = pending.next() {
             let service = Arc::clone(&service);
             join_set.spawn_blocking(move || {
-                let record = if use_sqlite_answers {
-                    resolve_relaxed_top1_with_sqlite_answers(&service, &next_request)?
-                } else {
-                    resolve_relaxed_top1(&service, &next_request)?
-                };
+                let record = resolve_relaxed_top1_with_sqlite_answers(&service, &next_request)?;
                 Ok::<_, anyhow::Error>((next_index, record))
             });
         }
@@ -654,30 +622,43 @@ fn resolve_relaxed_top1(
     if let Some(candidate) =
         select_best_relaxed_candidate(request, candidate_pool, &hospital_candidates, &hospital_anchors)
     {
+        let safe_hospital_match = hospital_candidates
+            .first()
+            .is_some_and(|hospital| candidate_matches_hospital_safely(&candidate, hospital));
+        let matched_hospital = best_matching_hospital_candidate(&candidate, &hospital_candidates);
+        let selected_is_strong = relaxed_candidate_is_strong(&request.name, &candidate, safe_hospital_match);
         debug_print!(
-            "[resolve_relaxed_top1] insurer_id={} query={:?} select_best=hit candidate={} elapsed={:.3}s",
+            "[resolve_relaxed_top1] insurer_id={} query={:?} select_best=hit candidate={} strong={} elapsed={:.3}s",
             request.insurer_id,
             request.name,
             format!(
                 "{}:{} score={:.2}",
                 candidate.insurer_hospital_code, candidate.insurer_hospital_name, candidate.score
             ),
+            selected_is_strong,
             select_t0.elapsed().as_secs_f64()
         );
-        let matched_hospital = best_matching_hospital_candidate(&candidate, &hospital_candidates);
-        return Ok(relaxed_top1_record_from_insurer_candidate(
-            search_service,
-            &request.name,
-            &candidate,
-            matched_hospital,
-        ));
+        if selected_is_strong {
+            return Ok(relaxed_top1_record_from_insurer_candidate(
+                search_service,
+                &request.name,
+                &candidate,
+                matched_hospital,
+            ));
+        }
+        debug_print!(
+            "[resolve_relaxed_top1] insurer_id={} query={:?} select_best=weak -> continue_to_best_effort",
+            request.insurer_id,
+            request.name
+        );
+    } else {
+        debug_print!(
+            "[resolve_relaxed_top1] insurer_id={} query={:?} select_best=miss elapsed={:.3}s",
+            request.insurer_id,
+            request.name,
+            select_t0.elapsed().as_secs_f64()
+        );
     }
-    debug_print!(
-        "[resolve_relaxed_top1] insurer_id={} query={:?} select_best=miss elapsed={:.3}s",
-        request.insurer_id,
-        request.name,
-        select_t0.elapsed().as_secs_f64()
-    );
 
     #[cfg(debug_assertions)]
     let best_effort_t0 = std::time::Instant::now();
@@ -703,6 +684,15 @@ fn resolve_relaxed_top1(
             relaxed_top1_record_from_insurer_candidate(search_service, &request.name, &candidate, matched_hospital)
         })
         .unwrap_or_else(empty_top1_record))
+}
+
+#[cfg(feature = "search")]
+fn relaxed_candidate_is_strong(
+    query: &str,
+    candidate: &InsurerHospitalSearchCandidate,
+    safe_hospital_match: bool,
+) -> bool {
+    candidate_matches_query_safely(query, candidate) || safe_hospital_match
 }
 
 #[cfg(feature = "search")]
@@ -881,6 +871,19 @@ fn candidate_matches_hospital_safely(candidate: &InsurerHospitalSearchCandidate,
                 .iter()
                 .any(|hospital_name| is_absolutely_safe_hospital_conversion(&candidate_name, hospital_name))
         })
+}
+
+#[cfg(feature = "search")]
+fn candidate_matches_hospital_location(
+    candidate: &InsurerHospitalSearchCandidate,
+    hospital: &HospitalCandidate,
+) -> bool {
+    request_location_match_level(
+        payload_text(&hospital.payload, &["pv", "province"]).as_deref(),
+        payload_text(&hospital.payload, &["ct", "city"]).as_deref(),
+        payload_text(&hospital.payload, &["dt", "district"]).as_deref(),
+        &candidate.payload,
+    ) >= LocationMatchLevel::ExactCity
 }
 
 #[cfg(feature = "search")]
@@ -1259,7 +1262,9 @@ struct RelaxedRankedCandidate {
     candidate: InsurerHospitalSearchCandidate,
     accept_state: AcceptState,
     safe_query_match: bool,
+    safe_hospital_match: bool,
     location_match_level: LocationMatchLevel,
+    query_embedded_location_match_level: LocationMatchLevel,
 }
 
 #[cfg(feature = "search")]
@@ -1276,6 +1281,49 @@ fn rank_relaxed_candidates(
         .collect::<Vec<_>>();
 
     ranked.sort_by(|left, right| compare_relaxed_ranked_candidates(request, left, right));
+    debug_print!(
+        "[relaxed_ranked] query={:?} top={:?}",
+        request.name,
+        ranked
+            .iter()
+            .take(10)
+            .map(|ranked| {
+                let strength = query_candidate_grouped_token_rerank_score(&request.name, &ranked.candidate);
+                let branch_like = ranked
+                    .candidate
+                    .insurer_hospital_name
+                    .contains("分院")
+                    || ranked.candidate.insurer_hospital_name.contains("分部")
+                    || ranked.candidate.insurer_hospital_name.contains("院区")
+                    || ranked.candidate.insurer_hospital_name.contains("门诊部")
+                    || ranked.candidate.insurer_hospital_name.contains("社区卫生服务站")
+                    || ranked.candidate.insurer_hospital_name.contains("社区卫生服务中心")
+                    || ranked.candidate.insurer_hospital_name.contains("卫生服务站")
+                    || ranked.candidate.insurer_hospital_name.contains("卫生服务中心");
+                let weighted = grouped_token_rerank_score_value(strength, branch_like);
+                format!(
+                    "{}:{} exact={} full={} match={}/{} distinct={}/{} rule={} edit={} group_edit={} composite={} weighted={} safe_query={} safe_hospital={} location={:?} score={:.2}",
+                    ranked.candidate.insurer_hospital_code,
+                    ranked.candidate.insurer_hospital_name,
+                    strength.exact_rank,
+                    strength.full_match,
+                    strength.match_count,
+                    strength.total_count,
+                    strength.distinctive_match_count,
+                    strength.distinctive_total_count,
+                    strength.rule_score,
+                    strength.edit_similarity,
+                    strength.group_edit_score,
+                    strength.composite_score,
+                    weighted,
+                    ranked.safe_query_match,
+                    ranked.safe_hospital_match,
+                    ranked.location_match_level,
+                    ranked.candidate.score
+                )
+            })
+            .collect::<Vec<_>>()
+    );
     ranked
 }
 
@@ -1296,14 +1344,34 @@ fn build_relaxed_ranked_candidate(
     candidate: InsurerHospitalSearchCandidate,
 ) -> RelaxedRankedCandidate {
     let safe_query_match = candidate_matches_query_safely(&request.name, &candidate);
-    let location_match_level = request_location_match_level(
+    let top_hospital = hospital_candidates.first();
+    let safe_hospital_match =
+        top_hospital.is_some_and(|hospital| candidate_matches_hospital_safely(&candidate, hospital));
+    let top_hospital_location_match =
+        top_hospital.is_some_and(|hospital| candidate_matches_hospital_location(&candidate, hospital));
+    let request_location_match_level = request_location_match_level(
         request.province.as_deref(),
         request.city.as_deref(),
         request.district.as_deref(),
         &candidate.payload,
     );
+    let query_embedded_location_match_level = query_embedded_location_match_level(&request.name, &candidate.payload);
+    let effective_query_embedded_location_match_level = if (safe_hospital_match || top_hospital_location_match)
+        && query_embedded_location_match_level == LocationMatchLevel::Conflict
+    {
+        // Query names like "广州中医药大学深圳医院（福田）" can carry an organization prefix
+        // that is not the hospital's actual city. If the candidate safely matches the
+        // normalized hospital top1, or at least shares the top hospital's own location,
+        // do not let the query-embedded location override that.
+        LocationMatchLevel::Unknown
+    } else {
+        query_embedded_location_match_level
+    };
+    let location_match_level = merge_location_match_levels(
+        request_location_match_level,
+        effective_query_embedded_location_match_level,
+    );
 
-    let _ = hospital_candidates;
     let _ = hospital_anchors;
     let accept_state = relaxed_candidate_accept_state(location_match_level, safe_query_match);
 
@@ -1311,7 +1379,9 @@ fn build_relaxed_ranked_candidate(
         candidate,
         accept_state,
         safe_query_match,
+        safe_hospital_match,
         location_match_level,
+        query_embedded_location_match_level: effective_query_embedded_location_match_level,
     }
 }
 
@@ -1328,7 +1398,13 @@ fn compare_relaxed_ranked_candidates(
         .cmp(&accept_state_rank(left.accept_state))
         .then_with(|| compare_candidates_by_grouped_token_rerank(&request.name, &left.candidate, &right.candidate))
         .then_with(|| right.safe_query_match.cmp(&left.safe_query_match))
+        .then_with(|| right.safe_hospital_match.cmp(&left.safe_hospital_match))
         .then_with(|| right.location_match_level.cmp(&left.location_match_level))
+        .then_with(|| {
+            right
+                .query_embedded_location_match_level
+                .cmp(&left.query_embedded_location_match_level)
+        })
         .then_with(|| right.candidate.score.total_cmp(&left.candidate.score))
         .then_with(|| left_name_len.cmp(&right_name_len))
         .then_with(|| {
@@ -1349,6 +1425,14 @@ fn relaxed_candidate_accept_state(location_match_level: LocationMatchLevel, safe
         return AcceptState::AutoAccept;
     }
     AcceptState::CandidateOnly
+}
+
+#[cfg(feature = "search")]
+fn merge_location_match_levels(left: LocationMatchLevel, right: LocationMatchLevel) -> LocationMatchLevel {
+    if left == LocationMatchLevel::Conflict || right == LocationMatchLevel::Conflict {
+        return LocationMatchLevel::Conflict;
+    }
+    left.max(right)
 }
 
 #[cfg(feature = "search")]
@@ -1444,6 +1528,8 @@ fn insurer_candidate_confidence_score(query: &str, candidate: &InsurerHospitalSe
             .is_some_and(|name| is_absolutely_safe_hospital_conversion(query, name))
     {
         100
+    } else if query_embedded_location_match_level(query, &candidate.payload) == LocationMatchLevel::Conflict {
+        50
     } else {
         70
     }
@@ -1627,7 +1713,11 @@ mod tests {
             standard_hospital_name: None,
             source: "test".to_string(),
             score: 91.0,
-            payload: json!({}),
+            payload: json!({
+                "pv": "广东省",
+                "ct": "广州市",
+                "dt": "南沙区"
+            }),
         };
 
         assert_eq!(
@@ -1636,7 +1726,7 @@ mod tests {
         );
         assert_eq!(
             insurer_candidate_confidence_score("广州市番禺区第二人民医院", &unsafe_candidate),
-            70
+            50
         );
     }
 
@@ -1665,7 +1755,9 @@ mod tests {
             },
             accept_state: AcceptState::CandidateOnly,
             safe_query_match: false,
+            safe_hospital_match: false,
             location_match_level: LocationMatchLevel::Unknown,
+            query_embedded_location_match_level: LocationMatchLevel::Unknown,
         };
         let maternity = super::RelaxedRankedCandidate {
             candidate: InsurerHospitalSearchCandidate {
@@ -1681,13 +1773,68 @@ mod tests {
             },
             accept_state: AcceptState::CandidateOnly,
             safe_query_match: false,
+            safe_hospital_match: false,
             location_match_level: LocationMatchLevel::Unknown,
+            query_embedded_location_match_level: LocationMatchLevel::Unknown,
         };
 
         assert_eq!(
             super::compare_relaxed_ranked_candidates(&request, &city_hospital, &maternity),
             std::cmp::Ordering::Less
         );
+    }
+
+    #[test]
+    fn test_build_relaxed_ranked_candidate_ignores_query_embedded_conflict_for_safe_hospital_match() {
+        let request = InsurerHospitalResolveRequest {
+            insurer_id: "zj".to_string(),
+            name: "广州中医药大学深圳医院（福田）".to_string(),
+            province: None,
+            city: None,
+            district: None,
+            limit: Some(5),
+        };
+        let hospital = HospitalCandidate {
+            id: "h1".to_string(),
+            name: "广州中医药大学深圳医院(福田)".to_string(),
+            aliases: vec!["深圳市福田区中医院".to_string()],
+            confidence: 1.0,
+            score: 90,
+            match_details: crate::search::hospital_resolver::HospitalMatchDetails {
+                name_match: 1.0,
+                alias_match: 1.0,
+                province_match: true,
+                city_match: true,
+            },
+            reasons: vec![],
+            payload: json!({
+                "pv": "广东省",
+                "ct": "深圳市",
+                "dt": "福田区",
+            }),
+        };
+        let candidate = InsurerHospitalSearchCandidate {
+            id: "zj\t0016586".to_string(),
+            canonical_code: "0016586".to_string(),
+            insurer_hospital_code: "0016586".to_string(),
+            insurer_hospital_name: "广州中医药大学深圳附属医院深圳市中医院".to_string(),
+            standard_hospital_id: None,
+            standard_hospital_name: Some("深圳市福田区中医院".to_string()),
+            source: "test".to_string(),
+            score: 32.61,
+            payload: json!({
+                "pv": "广东省",
+                "ct": "深圳市",
+                "dt": "福田区",
+            }),
+        };
+
+        let ranked = super::build_relaxed_ranked_candidate(&request, &[hospital], &[], candidate);
+
+        assert!(ranked.safe_hospital_match);
+        assert_ne!(ranked.location_match_level, LocationMatchLevel::Conflict);
+        assert_ne!(ranked.query_embedded_location_match_level, LocationMatchLevel::Conflict);
+        assert_ne!(ranked.accept_state, AcceptState::Reject);
     }
 
     #[test]
@@ -2165,6 +2312,86 @@ mod tests {
             InsurerHospitalResolveRequest {
                 insurer_id: "zj".to_string(),
                 name: "北京市昌平区回龙观社区卫生服务中心".to_string(),
+                province: None,
+                city: None,
+                district: None,
+                limit: Some(5),
+            },
+        );
+    }
+
+    #[test]
+    #[ignore = "debug with current local runtime data"]
+    fn debug_liangxiang_relaxed_with_current_runtime_data() {
+        debug_relaxed_trace_with_current_runtime_data(
+            "liangxiang",
+            InsurerHospitalResolveRequest {
+                insurer_id: "zj".to_string(),
+                name: "北京市房山区良乡医院".to_string(),
+                province: None,
+                city: None,
+                district: None,
+                limit: Some(5),
+            },
+        );
+    }
+
+    #[test]
+    #[ignore = "debug with current local runtime data"]
+    fn debug_pudong_people_relaxed_with_current_runtime_data() {
+        debug_relaxed_trace_with_current_runtime_data(
+            "pudong_people",
+            InsurerHospitalResolveRequest {
+                insurer_id: "zj".to_string(),
+                name: "上海市浦东新区人民医院".to_string(),
+                province: None,
+                city: None,
+                district: None,
+                limit: Some(5),
+            },
+        );
+    }
+
+    #[test]
+    #[ignore = "debug with current local runtime data"]
+    fn debug_guangdong_qifu_relaxed_with_current_runtime_data() {
+        debug_relaxed_trace_with_current_runtime_data(
+            "guangdong_qifu",
+            InsurerHospitalResolveRequest {
+                insurer_id: "zj".to_string(),
+                name: "广东祈福医院有限公司".to_string(),
+                province: None,
+                city: None,
+                district: None,
+                limit: Some(5),
+            },
+        );
+    }
+
+    #[test]
+    #[ignore = "debug with current local runtime data"]
+    fn debug_guangzhou_pifu_relaxed_with_current_runtime_data() {
+        debug_relaxed_trace_with_current_runtime_data(
+            "guangzhou_pifu",
+            InsurerHospitalResolveRequest {
+                insurer_id: "zj".to_string(),
+                name: "广州市皮肤病医院".to_string(),
+                province: None,
+                city: None,
+                district: None,
+                limit: Some(5),
+            },
+        );
+    }
+
+    #[test]
+    #[ignore = "debug with current local runtime data"]
+    fn debug_guangzhou_zhongyi_shenzhen_futian_relaxed_with_current_runtime_data() {
+        debug_relaxed_trace_with_current_runtime_data(
+            "guangzhou_zhongyi_shenzhen_futian",
+            InsurerHospitalResolveRequest {
+                insurer_id: "zj".to_string(),
+                name: "广州中医药大学深圳医院（福田）".to_string(),
                 province: None,
                 city: None,
                 district: None,

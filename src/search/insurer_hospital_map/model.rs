@@ -62,6 +62,29 @@ pub struct ManualConfirmRequest {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+pub struct UpsertInsurerHospitalAnswerRequest {
+    pub insurer_id: String,
+    pub query_hospital_name: String,
+    pub insurer_hospital_name: String,
+    #[serde(default)]
+    pub source: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct StandardHospitalMatchRecord {
+    pub id: String,
+    pub name: String,
+    pub score: u8,
+    pub reasons: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct InsurerHospitalAnswerUpsertResponse {
+    pub answer: medical_search_sqlite::SqliteInsurerHospitalAnswer,
+    pub standard_hospital_match: Option<StandardHospitalMatchRecord>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
 pub struct CreateMissingHospitalRequest {
     pub insurer_id: String,
     pub insurer_hospital_code: String,

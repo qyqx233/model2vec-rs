@@ -24,9 +24,10 @@ use crate::{
         document_import::{InputFormat, SearchDocument},
         domain::SearchDomain,
         insurer_hospital_map::{
-            create_missing_hospital, import_from_file, manual_confirm, CreateMissingHospitalRequest,
-            InsurerHospitalMapImportRequest, InsurerHospitalMapImportResponse, InsurerHospitalMapLookup,
-            ManualConfirmRequest, NO_HOSPITAL_CODE,
+            create_missing_hospital, import_from_file, manual_confirm, upsert_insurer_hospital_answer,
+            CreateMissingHospitalRequest, InsurerHospitalAnswerUpsertResponse, InsurerHospitalMapImportRequest,
+            InsurerHospitalMapImportResponse, InsurerHospitalMapLookup, ManualConfirmRequest,
+            UpsertInsurerHospitalAnswerRequest, NO_HOSPITAL_CODE,
         },
     },
 };
@@ -126,6 +127,7 @@ pub(crate) fn admin_routes() -> Router<Arc<SearchAppState>> {
             "/admin/insurer-hospital-map/missing-hospital",
             post(insurer_hospital_missing_hospital_handler),
         )
+        .route("/admin/insurer-hospital-answer", post(insurer_hospital_answer_handler))
 }
 
 #[cfg(feature = "search")]
@@ -383,6 +385,36 @@ async fn insurer_hospital_map_confirm_handler(
         .await
         .map_err(|e| json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("confirm task panicked: {e}")))?
         .map_err(|e| json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    Ok(Json(result))
+}
+
+#[cfg(feature = "search")]
+async fn insurer_hospital_answer_handler(
+    State(state): State<Arc<SearchAppState>>,
+    Json(body): Json<UpsertInsurerHospitalAnswerRequest>,
+) -> Result<Json<InsurerHospitalAnswerUpsertResponse>, (StatusCode, Json<ErrorResponse>)> {
+    if body.insurer_id.trim().is_empty() {
+        return Err(json_error(StatusCode::BAD_REQUEST, "insurer_id is empty"));
+    }
+    if body.query_hospital_name.trim().is_empty() {
+        return Err(json_error(StatusCode::BAD_REQUEST, "query_hospital_name is empty"));
+    }
+    if body.insurer_hospital_name.trim().is_empty() {
+        return Err(json_error(StatusCode::BAD_REQUEST, "insurer_hospital_name is empty"));
+    }
+
+    let settings = state.service.settings().clone();
+    let service = Arc::clone(&state.service);
+    let result = tokio::task::spawn_blocking(move || upsert_insurer_hospital_answer(&settings, &service, body))
+        .await
+        .map_err(|e| {
+            json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("upsert answer task panicked: {e}"),
+            )
+        })?
+        .map_err(|e| json_error(StatusCode::BAD_REQUEST, e.to_string()))?;
 
     Ok(Json(result))
 }
